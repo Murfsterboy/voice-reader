@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="0" fill="#1f3a7a"/>
+  <rect x="0" y="0" width="512" height="512" fill="url(#g)"/>
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3a63c9"/>
+      <stop offset="1" stop-color="#16285a"/>
+    </linearGradient>
+  </defs>
+  <!-- open book -->
+  <path d="M106 170c50-14 100-10 140 14v190c-40-24-90-28-140-14z" fill="#f4f1e8"/>
+  <path d="M266 184c40-24 90-28 140-14v190c-50-14-100-10-140 14z" fill="#e4dfd1"/>
+  <!-- sound waves -->
+  <g fill="none" stroke="#ffd666" stroke-width="18" stroke-linecap="round">
+    <path d="M300 236v62"/>
+    <path d="M336 214v106"/>
+    <path d="M372 240v54"/>
+  </g>
+  <g stroke="#9aa3b8" stroke-width="10" stroke-linecap="round">
+    <path d="M136 216h80M136 250h80M136 284h80M136 318h56"/>
+  </g>
+</svg>

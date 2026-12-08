@@ -1,0 +1,602 @@
+import { docs, audioCache } from './db.js';
+import { importFile, ACCEPT } from './importers.js';
+import { buildSentences, paragraphsFromPlainText } from './text.js';
+import { settings, ENGINE_LABELS, engineReady } from './settings.js';
+import {
+  createCloudProvider, getBrowserVoices, elevenlabs, ELEVEN_MODELS, OPENAI_VOICES, OPENAI_MODELS,
+} from './engines.js';
+import { BrowserPlayer, CloudPlayer } from './player.js';
+
+const $ = (sel) => document.querySelector(sel);
+const CHARS_PER_SEC = 15; // rough speaking speed at 1x, for "time left"
+
+const state = {
+  doc: null,
+  player: null,
+  spans: [],
+  curSpan: null,
+  lastUserScroll: 0,
+  saveTimer: null,
+  sleepTimer: null,
+  sleepEnds: 0,
+  wakeLock: null,
+};
+
+// ---------- Theme ----------
+const mq = matchMedia('(prefers-color-scheme: light)');
+const applyTheme = () => (document.documentElement.dataset.theme = mq.matches ? 'light' : 'dark');
+applyTheme();
+mq.addEventListener('change', applyTheme);
+
+// ---------- Helpers ----------
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+function hue(str) {
+  let h = 0;
+  for (const c of str) h = (h * 31 + c.charCodeAt(0)) % 360;
+  return h;
+}
+function fmtDuration(sec) {
+  if (!isFinite(sec) || sec <= 0) return '';
+  const m = Math.round(sec / 60);
+  if (m < 1) return '<1 min left';
+  if (m < 60) return `${m} min left`;
+  return `${Math.floor(m / 60)} h ${m % 60} min left`;
+}
+function effectiveEngine(doc) {
+  const wanted = doc?.engine || settings.get('defaultEngine');
+  return engineReady(wanted) ? wanted : 'browser';
+}
+
+// ---------- Library ----------
+async function renderLibrary() {
+  const list = (await docs.all()).sort((a, b) => (b.openedAt || b.createdAt) - (a.openedAt || a.createdAt));
+  const ul = $('#book-list');
+  ul.innerHTML = '';
+  $('#empty').hidden = list.length > 0;
+  for (const d of list) {
+    const pct = d.sentences.length ? Math.round((d.pos / Math.max(1, d.sentences.length - 1)) * 100) : 0;
+    const engine = d.engine ? ENGINE_LABELS[d.engine] : 'Default voice';
+    const li = document.createElement('li');
+    li.className = 'book';
+    li.innerHTML = `
+      <div class="cover" style="background:hsl(${hue(d.title)} 45% 42%)">${esc(d.title.trim()[0] || '?').toUpperCase()}</div>
+      <div class="meta">
+        <div class="name">${esc(d.title)}</div>
+        <div class="sub">${pct}% · ${engine} · ${fmtDuration(d.chars / CHARS_PER_SEC).replace(' left', '')}</div>
+        <div class="bar"><i style="width:${pct}%"></i></div>
+      </div>
+      <button class="icon-btn del" aria-label="Delete ${esc(d.title)}">
+        <svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>
+      </button>`;
+    li.addEventListener('click', () => openDoc(d.id));
+    li.querySelector('.del').addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if (!confirm(`Delete “${d.title}”?`)) return;
+      await docs.delete(d.id);
+      renderLibrary();
+    });
+    ul.appendChild(li);
+  }
+}
+
+async function addDoc(title, paragraphs) {
+  const sentences = buildSentences(paragraphs);
+  if (!sentences.length) throw new Error('No readable text found. (Scanned PDFs without a text layer can’t be read yet.)');
+  const doc = {
+    id: uid(),
+    title: title || 'Untitled',
+    sentences,
+    chars: sentences.reduce((n, s) => n + s.t.length + 1, 0),
+    pos: 0,
+    engine: null,
+    createdAt: Date.now(),
+  };
+  await docs.put(doc);
+  return doc;
+}
+
+$('#file-input').accept = ACCEPT;
+$('#file-input').addEventListener('change', async (e) => {
+  const files = Array.from(e.target.files);
+  e.target.value = '';
+  const status = $('#import-status');
+  let last;
+  for (const file of files) {
+    status.classList.remove('error');
+    status.textContent = `Importing ${file.name}…`;
+    try {
+      const { title, paragraphs } = await importFile(file, (m) => (status.textContent = `${file.name}: ${m}`));
+      last = await addDoc(title, paragraphs);
+      status.textContent = '';
+    } catch (err) {
+      console.error(err);
+      status.classList.add('error');
+      status.textContent = err.message;
+    }
+  }
+  await renderLibrary();
+  if (files.length === 1 && last) openDoc(last.id);
+});
+
+$('#paste-btn').addEventListener('click', async () => {
+  $('#paste-title').value = '';
+  $('#paste-text').value = '';
+  $('#paste-dialog').showModal();
+  try {
+    // Pre-fill from the clipboard when the browser allows it.
+    const clip = await navigator.clipboard?.readText?.();
+    if (clip && !$('#paste-text').value) $('#paste-text').value = clip;
+  } catch {}
+});
+$('#paste-dialog').addEventListener('close', async () => {
+  if ($('#paste-dialog').returnValue !== 'ok') return;
+  const text = $('#paste-text').value;
+  if (!text.trim()) return;
+  const paragraphs = paragraphsFromPlainText(text);
+  const title = $('#paste-title').value.trim() || paragraphs[0].slice(0, 60);
+  const doc = await addDoc(title, paragraphs);
+  await renderLibrary();
+  openDoc(doc.id);
+});
+
+// ---------- Reader ----------
+function renderText(doc) {
+  const article = $('#text');
+  article.innerHTML = '';
+  state.spans = [];
+  let p = null;
+  let lastP = -1;
+  const frag = document.createDocumentFragment();
+  doc.sentences.forEach((s, i) => {
+    if (s.p !== lastP) {
+      p = document.createElement('p');
+      frag.appendChild(p);
+      lastP = s.p;
+    } else {
+      p.appendChild(document.createTextNode(' '));
+    }
+    const span = document.createElement('span');
+    span.className = 's';
+    span.dataset.i = i;
+    span.textContent = s.t;
+    p.appendChild(span);
+    state.spans.push(span);
+  });
+  article.appendChild(frag);
+}
+
+$('#text').addEventListener('click', (e) => {
+  const span = e.target.closest('.s');
+  if (!span || !state.player) return;
+  if (getSelection().toString()) return; // don't jump while selecting text
+  state.player.play(+span.dataset.i);
+});
+
+function highlight(i, scroll = true) {
+  const span = state.spans[i];
+  if (state.curSpan && state.curSpan !== span) {
+    state.curSpan.classList.remove('cur');
+    if (state.curSpan.firstElementChild) state.curSpan.textContent = state.doc.sentences[+state.curSpan.dataset.i].t;
+  }
+  if (!span) return;
+  span.classList.add('cur');
+  state.curSpan = span;
+  if (scroll && Date.now() - state.lastUserScroll > 4000) {
+    const r = span.getBoundingClientRect();
+    const footer = $('.player').getBoundingClientRect().top;
+    if (r.top < 70 || r.bottom > footer - 20) span.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }
+  updateProgress(i);
+}
+
+function highlightWord(i, start, end) {
+  const span = state.spans[i];
+  if (!span) return;
+  const t = state.doc.sentences[i].t;
+  span.innerHTML = `${esc(t.slice(0, start))}<mark>${esc(t.slice(start, end))}</mark>${esc(t.slice(end))}`;
+}
+
+['wheel', 'touchmove'].forEach((ev) =>
+  window.addEventListener(ev, () => (state.lastUserScroll = Date.now()), { passive: true })
+);
+
+function updateProgress(i) {
+  const doc = state.doc;
+  const n = doc.sentences.length;
+  $('#progress').max = Math.max(0, n - 1);
+  $('#progress').value = i;
+  $('#pos-label').textContent = `${Math.round((i / Math.max(1, n - 1)) * 100)}%`;
+  let remaining = 0;
+  for (let k = i; k < n; k++) remaining += doc.sentences[k].t.length + 1;
+  $('#time-left').textContent = fmtDuration(remaining / (CHARS_PER_SEC * settings.get('rate')));
+  doc.pos = i;
+  scheduleSave();
+}
+
+function scheduleSave() {
+  clearTimeout(state.saveTimer);
+  state.saveTimer = setTimeout(saveDoc, 1500);
+}
+function saveDoc() {
+  clearTimeout(state.saveTimer);
+  if (state.doc) docs.put(state.doc).catch(console.error);
+}
+
+function setPlayState(s, msg = '') {
+  $('#play').dataset.state = s;
+  $('#play').setAttribute('aria-label', s === 'playing' ? 'Pause' : 'Play');
+  $('#player-msg').textContent = s === 'error' ? msg : '';
+  if ('mediaSession' in navigator) {
+    navigator.mediaSession.playbackState = s === 'playing' || s === 'loading' ? 'playing' : 'paused';
+  }
+  if (s === 'playing' || s === 'loading') keepAwake();
+  else releaseWake();
+  if (s === 'paused' || s === 'ended') saveDoc();
+}
+
+async function makePlayer() {
+  state.player?.destroy();
+  const doc = state.doc;
+  const engine = effectiveEngine(doc);
+  const cb = {
+    onSentence: (i) => highlight(i),
+    onWord: (i, a, b) => highlightWord(i, a, b),
+    onState: setPlayState,
+  };
+  const rate = settings.get('rate');
+  if (engine === 'browser') {
+    const voices = await getBrowserVoices();
+    const voice = voices.find((v) => v.voiceURI === settings.get('browserVoice')) || null;
+    state.player = new BrowserPlayer(doc.sentences, cb, { voice, rate });
+  } else {
+    state.player = new CloudPlayer(doc.sentences, cb, { provider: createCloudProvider(engine), rate });
+  }
+  state.player.index = doc.pos;
+  setPlayState('paused');
+  const wanted = doc.engine || settings.get('defaultEngine');
+  if (wanted !== engine) {
+    $('#player-msg').textContent = `${ENGINE_LABELS[wanted]} isn’t set up yet, so the device voice is used. Add a key in Settings.`;
+  }
+}
+
+function fillEngineSelect() {
+  const sel = $('#book-engine');
+  const def = settings.get('defaultEngine');
+  sel.innerHTML = `<option value="">Default: ${ENGINE_LABELS[def]}</option>` +
+    Object.entries(ENGINE_LABELS)
+      .map(([k, v]) => `<option value="${k}">${v}${engineReady(k) ? '' : ' (not set up)'}</option>`)
+      .join('');
+  sel.value = state.doc?.engine || '';
+}
+
+$('#book-engine').addEventListener('change', async (e) => {
+  const wasPlaying = state.player?.playing;
+  state.player?.destroy();
+  state.doc.engine = e.target.value || null;
+  saveDoc();
+  await makePlayer();
+  if (wasPlaying) state.player.play(state.doc.pos);
+});
+
+async function openDoc(id) {
+  const doc = await docs.get(id);
+  if (!doc) return;
+  doc.openedAt = Date.now();
+  state.doc = doc;
+  history.pushState({ doc: id }, '', '#' + id);
+  $('#library').hidden = true;
+  $('#reader').hidden = false;
+  $('#reader-title').textContent = doc.title;
+  document.title = doc.title + ' · Voice Reader';
+  renderText(doc);
+  fillEngineSelect();
+  $('#rate-label').textContent = settings.get('rate') + '×';
+  await makePlayer();
+  state.lastUserScroll = 0;
+  highlight(doc.pos);
+  requestAnimationFrame(() => state.spans[doc.pos]?.scrollIntoView({ block: 'center' }));
+  setMediaSession(doc);
+}
+
+function closeReader() {
+  saveDoc();
+  state.player?.destroy();
+  state.player = null;
+  state.doc = null;
+  state.curSpan = null;
+  clearSleep();
+  releaseWake();
+  $('#reader').hidden = true;
+  $('#library').hidden = false;
+  document.title = 'Voice Reader';
+  renderLibrary();
+}
+
+$('#back').addEventListener('click', () => history.back());
+window.addEventListener('popstate', () => {
+  if (!$('#reader').hidden) closeReader();
+});
+
+// ---------- Controls ----------
+$('#play').addEventListener('click', () => state.player?.toggle());
+$('#prev').addEventListener('click', () => state.player?.seek(state.player.index - 1));
+$('#next').addEventListener('click', () => state.player?.seek(state.player.index + 1));
+$('#progress').addEventListener('input', (e) => {
+  state.lastUserScroll = 0;
+  const i = +e.target.value;
+  if (state.player?.playing) {
+    highlight(i);
+  } else {
+    state.player.seek(i);
+  }
+});
+$('#progress').addEventListener('change', (e) => state.player?.playing && state.player.seek(+e.target.value));
+
+document.addEventListener('keydown', (e) => {
+  if ($('#reader').hidden || e.target.closest('input, textarea, select, dialog')) return;
+  if (e.code === 'Space') { e.preventDefault(); state.player?.toggle(); }
+  if (e.code === 'ArrowRight') state.player?.seek(state.player.index + 1);
+  if (e.code === 'ArrowLeft') state.player?.seek(state.player.index - 1);
+});
+
+function openSheet(title, options, current, onPick) {
+  $('#sheet-title').textContent = title;
+  const box = $('#sheet-options');
+  box.innerHTML = '';
+  for (const [value, label] of options) {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.value = String(value);
+    if (value === current) b.className = 'on';
+    b.addEventListener('click', () => onPick(value));
+    box.appendChild(b);
+  }
+  $('#sheet').showModal();
+}
+
+const RATES = [0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3];
+$('#rate-btn').addEventListener('click', () =>
+  openSheet('Speed', RATES.map((r) => [r, r + '×']), settings.get('rate'), (r) => {
+    settings.set({ rate: r });
+    $('#rate-label').textContent = r + '×';
+    state.player?.setRate(r);
+    if (state.doc) updateProgress(state.player.index);
+  })
+);
+
+$('#sleep-btn').addEventListener('click', () =>
+  openSheet('Sleep timer', [[0, 'Off'], [5, '5 min'], [15, '15 min'], [30, '30 min'], [45, '45 min'], [60, '60 min'], [90, '90 min']],
+    state.sleepEnds ? -1 : 0,
+    (m) => {
+      clearSleep();
+      if (!m) return;
+      state.sleepEnds = Date.now() + m * 60000;
+      state.sleepTimer = setInterval(tickSleep, 1000);
+      tickSleep();
+    })
+);
+function tickSleep() {
+  const left = state.sleepEnds - Date.now();
+  if (left <= 0) {
+    state.player?.playing && state.player.pause();
+    clearSleep();
+    return;
+  }
+  const m = Math.floor(left / 60000);
+  const s = Math.floor((left % 60000) / 1000);
+  $('#sleep-label').textContent = `${m}:${String(s).padStart(2, '0')}`;
+}
+function clearSleep() {
+  clearInterval(state.sleepTimer);
+  state.sleepEnds = 0;
+  $('#sleep-label').textContent = 'Off';
+}
+
+$('#font-btn').addEventListener('click', () => {
+  $('#font-pop').hidden = !$('#font-pop').hidden;
+});
+$('#font-pop').addEventListener('click', (e) => {
+  const d = +e.target.dataset.font;
+  if (!d) return;
+  setFont(Math.min(40, Math.max(14, settings.get('fontSize') + d)));
+});
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('#font-pop, #font-btn')) $('#font-pop').hidden = true;
+});
+function setFont(px) {
+  settings.set({ fontSize: px });
+  document.documentElement.style.setProperty('--font-size', px + 'px');
+  $('#font-size-label').textContent = px + 'px';
+}
+setFont(settings.get('fontSize'));
+
+// ---------- Lock screen / headset controls ----------
+function setMediaSession(doc) {
+  if (!('mediaSession' in navigator)) return;
+  navigator.mediaSession.metadata = new MediaMetadata({
+    title: doc.title,
+    artist: 'Voice Reader',
+    artwork: [{ src: 'icons/icon-512.png', sizes: '512x512', type: 'image/png' }],
+  });
+  const h = {
+    play: () => state.player?.play(state.player.index),
+    pause: () => state.player?.pause(),
+    previoustrack: () => state.player?.seek(state.player.index - 1),
+    nexttrack: () => state.player?.seek(state.player.index + 1),
+    seekbackward: () => state.player?.seek(state.player.index - 3),
+    seekforward: () => state.player?.seek(state.player.index + 3),
+  };
+  for (const [k, fn] of Object.entries(h)) {
+    try { navigator.mediaSession.setActionHandler(k, fn); } catch {}
+  }
+}
+
+// Device voices stop when the screen turns off on Android, so keep it on while reading.
+async function keepAwake() {
+  if (state.wakeLock || !('wakeLock' in navigator) || effectiveEngine(state.doc) !== 'browser') return;
+  try {
+    state.wakeLock = await navigator.wakeLock.request('screen');
+    state.wakeLock.addEventListener('release', () => (state.wakeLock = null));
+  } catch {}
+}
+function releaseWake() {
+  state.wakeLock?.release().catch(() => {});
+  state.wakeLock = null;
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') saveDoc();
+  else if (state.player?.playing) keepAwake();
+});
+
+// ---------- Settings ----------
+const sd = $('#settings-dialog');
+
+async function fillSettings() {
+  const s = settings.all();
+  $('#s-default-engine').innerHTML = Object.entries(ENGINE_LABELS)
+    .map(([k, v]) => `<option value="${k}">${v}</option>`).join('');
+  $('#s-default-engine').value = s.defaultEngine;
+
+  const voices = await getBrowserVoices();
+  const lang = (navigator.language || 'en').slice(0, 2);
+  const sorted = [...voices].sort((a, b) =>
+    (b.lang.startsWith(lang) - a.lang.startsWith(lang)) || a.lang.localeCompare(b.lang) || a.name.localeCompare(b.name));
+  $('#s-browser-voice').innerHTML = `<option value="">System default</option>` +
+    sorted.map((v) => `<option value="${esc(v.voiceURI)}">${esc(v.name)} (${v.lang})${v.localService ? '' : ' · online'}</option>`).join('');
+  $('#s-browser-voice').value = s.browserVoice;
+
+  $('#s-eleven-key').value = s.elevenKey;
+  $('#s-eleven-voice').innerHTML = s.elevenVoice
+    ? `<option value="${esc(s.elevenVoice)}">${esc(s.elevenVoiceName || s.elevenVoice)}</option>`
+    : `<option value="">Load voices first</option>`;
+  $('#s-eleven-model').innerHTML = ELEVEN_MODELS.map(([k, v]) => `<option value="${k}">${v}</option>`).join('');
+  $('#s-eleven-model').value = s.elevenModel;
+
+  $('#s-openai-key').value = s.openaiKey;
+  $('#s-openai-voice').innerHTML = OPENAI_VOICES.map((v) => `<option>${v}</option>`).join('');
+  $('#s-openai-voice').value = s.openaiVoice;
+  $('#s-openai-model').innerHTML = OPENAI_MODELS.map(([k, v]) => `<option value="${k}">${v}</option>`).join('');
+  $('#s-openai-model').value = s.openaiModel;
+  $('#s-openai-instructions').value = s.openaiInstructions;
+
+  $('#s-cache').checked = s.cacheAudio;
+  $('#s-msg').textContent = '';
+  audioCache.count().then((n) => ($('#s-cache-count').textContent = `${n} clip${n === 1 ? '' : 's'} saved`));
+}
+
+function readSettings() {
+  const ev = $('#s-eleven-voice');
+  settings.set({
+    defaultEngine: $('#s-default-engine').value,
+    browserVoice: $('#s-browser-voice').value,
+    elevenKey: $('#s-eleven-key').value.trim(),
+    elevenVoice: ev.value,
+    elevenVoiceName: ev.selectedOptions[0]?.dataset.name || ev.selectedOptions[0]?.textContent || '',
+    elevenModel: $('#s-eleven-model').value,
+    openaiKey: $('#s-openai-key').value.trim(),
+    openaiVoice: $('#s-openai-voice').value,
+    openaiModel: $('#s-openai-model').value,
+    openaiInstructions: $('#s-openai-instructions').value,
+    cacheAudio: $('#s-cache').checked,
+  });
+}
+
+$('#open-settings').addEventListener('click', async () => {
+  await fillSettings();
+  sd.showModal();
+});
+sd.addEventListener('change', readSettings);
+sd.addEventListener('close', () => {
+  readSettings();
+  renderLibrary();
+});
+
+$('#s-eleven-load').addEventListener('click', async () => {
+  const key = $('#s-eleven-key').value.trim();
+  const msg = $('#s-msg');
+  msg.textContent = '';
+  if (!key) return (msg.textContent = 'Enter your ElevenLabs API key first.');
+  $('#s-eleven-load').disabled = true;
+  try {
+    const voices = await elevenlabs.listVoices(key);
+    const keep = settings.get('elevenVoice');
+    $('#s-eleven-voice').innerHTML = voices
+      .map((v) => `<option value="${esc(v.id)}" data-name="${esc(v.name)}">${esc(v.name)}${v.detail ? ' — ' + esc(v.detail) : ''}</option>`)
+      .join('');
+    if (voices.some((v) => v.id === keep)) $('#s-eleven-voice').value = keep;
+    readSettings();
+    elevenlabs.usage(key).then((u) => {
+      $('#s-eleven-usage').textContent = `${u.used.toLocaleString()} / ${u.limit.toLocaleString()} characters used this month (${u.tier})`;
+    }).catch(() => {});
+  } catch (e) {
+    msg.textContent = e.message;
+  } finally {
+    $('#s-eleven-load').disabled = false;
+  }
+});
+
+$('#s-clear-cache').addEventListener('click', async () => {
+  await audioCache.clear();
+  $('#s-cache-count').textContent = '0 clips saved';
+});
+
+let previewPlayer = null;
+sd.addEventListener('click', async (e) => {
+  const engine = e.target.dataset?.preview;
+  if (!engine) return;
+  readSettings();
+  previewPlayer?.destroy();
+  const msg = $('#s-msg');
+  msg.textContent = '';
+  if (!engineReady(engine)) {
+    msg.textContent = engine === 'elevenlabs' ? 'Add your API key and pick a voice first.' : 'Add your API key first.';
+    return;
+  }
+  const sentences = [{ t: 'Hello! This is how your documents will sound with this voice.', p: 0 }];
+  const cb = { onState: (s, m) => s === 'error' && (msg.textContent = m) };
+  if (engine === 'browser') {
+    const voice = (await getBrowserVoices()).find((v) => v.voiceURI === settings.get('browserVoice')) || null;
+    previewPlayer = new BrowserPlayer(sentences, cb, { voice, rate: settings.get('rate') });
+  } else {
+    previewPlayer = new CloudPlayer(sentences, cb, { provider: createCloudProvider(engine), rate: settings.get('rate') });
+  }
+  previewPlayer.play(0);
+});
+sd.addEventListener('close', () => previewPlayer?.destroy());
+
+// Settings changed while reading: rebuild the player so the new voice is used.
+sd.addEventListener('close', async () => {
+  if (!state.doc) return;
+  const wasPlaying = state.player?.playing;
+  fillEngineSelect();
+  await makePlayer();
+  if (wasPlaying) state.player.play(state.doc.pos);
+});
+
+// ---------- Start ----------
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  navigator.serviceWorker.register('sw.js').catch(console.error);
+}
+if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
+
+(async () => {
+  // Text shared from another app (Android share sheet) arrives as ?title=&text=&url=
+  const q = new URLSearchParams(location.search);
+  if (q.has('text') || q.has('title')) {
+    history.replaceState(null, '', location.pathname);
+    const text = [q.get('text'), q.get('url')].filter(Boolean).join('\n\n');
+    if (text.trim()) {
+      const paragraphs = paragraphsFromPlainText(text);
+      const doc = await addDoc(q.get('title') || paragraphs[0].slice(0, 60), paragraphs).catch(() => null);
+      await renderLibrary();
+      if (doc) return openDoc(doc.id);
+    }
+  }
+  await renderLibrary();
+  const id = location.hash.slice(1);
+  if (id && (await docs.get(id))) {
+    history.replaceState(null, '', location.pathname);
+    openDoc(id);
+  }
+})();
