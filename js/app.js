@@ -7,6 +7,10 @@ import {
   createCloudProvider, getBrowserVoices, elevenlabs, ELEVEN_MODELS, OPENAI_VOICES, OPENAI_MODELS,
 } from './engines.js';
 import { BrowserPlayer, CloudPlayer } from './player.js';
+import { applyDisplay } from './display.js';
+import { OCR_LANGS } from './ocr.js';
+import { addListening, markFinished, loadStats, summarize, fmtTime } from './stats.js';
+import { buildBackup, restoreBackup } from './backup.js';
 
 const $ = (sel) => document.querySelector(sel);
 const CHARS_PER_SEC = 15; // rough speaking speed at 1x, for "time left"
@@ -23,13 +27,13 @@ const state = {
   sleepAt: null, // sentence index to stop at ("end of chapter")
   wakeLock: null,
   chapterIdx: -1,
+  curPara: null,
+  playState: 'paused',
+  lastCounted: -1,
 };
 
 // ---------- Theme ----------
-const mq = matchMedia('(prefers-color-scheme: light)');
-const applyTheme = () => (document.documentElement.dataset.theme = mq.matches ? 'light' : 'dark');
-applyTheme();
-mq.addEventListener('change', applyTheme);
+// (applied by display.js when it loads)
 
 // ---------- Helpers ----------
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -57,6 +61,7 @@ async function renderLibrary() {
   const ul = $('#book-list');
   ul.innerHTML = '';
   $('#empty').hidden = list.length > 0;
+  const finished = loadStats().finished;
   for (const d of list) {
     const pct = d.sentences.length ? Math.round((d.pos / Math.max(1, d.sentences.length - 1)) * 100) : 0;
     const engine = d.engine ? ENGINE_LABELS[d.engine] : 'Default voice';
@@ -65,7 +70,7 @@ async function renderLibrary() {
     li.innerHTML = `
       <div class="cover" style="background:hsl(${hue(d.title)} 45% 42%)">${esc(d.title.trim()[0] || '?').toUpperCase()}</div>
       <div class="meta">
-        <div class="name">${esc(d.title)}</div>
+        <div class="name">${esc(d.title)}${finished[d.id] ? ' <span class="tag">Finished</span>' : ''}</div>
         <div class="sub">${pct}% · ${engine} · ${fmtDuration(d.chars / CHARS_PER_SEC).replace(' left', '')}</div>
         <div class="bar"><i style="width:${pct}%"></i></div>
       </div>
@@ -252,6 +257,8 @@ function renderText(doc) {
   const article = $('#text');
   article.innerHTML = '';
   state.spans = [];
+  state.curPara = null;
+  state.curSpan = null;
   let p = null;
   let lastP = -1;
   const chapterStarts = new Set((doc.chapters || []).map((c) => c.i));
@@ -306,6 +313,12 @@ function highlight(i, scroll = true) {
   if (!span) return;
   span.classList.add('cur');
   state.curSpan = span;
+  const para = span.parentElement;
+  if (state.curPara !== para) {
+    state.curPara?.classList.remove('cur-p');
+    para.classList.add('cur-p');
+    state.curPara = para;
+  }
   if (scroll && Date.now() - state.lastUserScroll > 4000) {
     const r = span.getBoundingClientRect();
     const footer = $('.player').getBoundingClientRect().top;
@@ -371,7 +384,41 @@ function saveDoc() {
   if (state.doc) docs.put(state.doc).catch(console.error);
 }
 
+// ---------- Listening stats ----------
+// Counts seconds only while the state is 'playing'. A single gap is capped at 30 s so
+// a suspended device doesn't add hours.
+const listen = { last: 0, timer: null };
+function flushListening() {
+  if (!listen.last) return;
+  const now = Date.now();
+  const sec = Math.min(30, (now - listen.last) / 1000);
+  listen.last = now;
+  if (sec > 0 && state.doc) addListening(state.doc.id, state.doc.title, { sec });
+}
+function startListening() {
+  if (listen.last) return;
+  listen.last = Date.now();
+  listen.timer = setInterval(flushListening, 5000);
+}
+function stopListening() {
+  flushListening();
+  listen.last = 0;
+  clearInterval(listen.timer);
+}
+function countSentence(i) {
+  if (state.playState !== 'playing' || i === state.lastCounted || !state.doc) return;
+  state.lastCounted = i;
+  addListening(state.doc.id, state.doc.title, { sentences: 1, chars: state.doc.sentences[i].t.length });
+}
+
 function setPlayState(s, msg = '') {
+  state.playState = s;
+  if (s === 'playing') startListening();
+  else stopListening();
+  if (s === 'ended' && state.doc) {
+    markFinished(state.doc.id, state.doc.title);
+    state.lastCounted = -1;
+  }
   $('#play').dataset.state = s;
   $('#play').setAttribute('aria-label', s === 'playing' ? 'Pause' : 'Play');
   $('#player-msg').textContent = s === 'error' ? msg : '';
@@ -388,7 +435,10 @@ async function makePlayer() {
   const doc = state.doc;
   const engine = effectiveEngine(doc);
   const cb = {
-    onSentence: (i) => highlight(i),
+    onSentence: (i) => {
+      highlight(i);
+      countSentence(i);
+    },
     onWord: (i, a, b) => highlightWord(i, a, b),
     onState: setPlayState,
   };
@@ -435,6 +485,7 @@ async function openDoc(id) {
   doc.bookmarks ||= [];
   state.doc = doc;
   state.chapterIdx = -2;
+  state.lastCounted = -1;
   history.pushState({ doc: id }, '', '#' + id);
   $('#library').hidden = true;
   $('#reader').hidden = false;
@@ -451,6 +502,7 @@ async function openDoc(id) {
 }
 
 function closeReader() {
+  stopListening();
   saveDoc();
   state.player?.destroy();
   state.player = null;
@@ -553,23 +605,38 @@ function clearSleep() {
   $('#sleep-label').textContent = 'Off';
 }
 
+// ---------- Display options ----------
+function syncDisplayPanel() {
+  for (const seg of document.querySelectorAll('#font-pop .seg')) {
+    const cur = String(settings.get(seg.dataset.key));
+    for (const b of seg.querySelectorAll('button')) b.setAttribute('aria-pressed', String(b.dataset.v === cur));
+  }
+  $('#font-size-label').textContent = settings.get('fontSize') + 'px';
+  $('#focus-toggle').setAttribute('aria-checked', String(!!settings.get('focusMode')));
+}
 $('#font-btn').addEventListener('click', () => {
+  syncDisplayPanel();
   $('#font-pop').hidden = !$('#font-pop').hidden;
 });
 $('#font-pop').addEventListener('click', (e) => {
-  const d = +e.target.dataset.font;
-  if (!d) return;
-  setFont(Math.min(40, Math.max(14, settings.get('fontSize') + d)));
+  const size = e.target.closest('[data-size]');
+  if (size) {
+    settings.set({ fontSize: Math.min(40, Math.max(14, settings.get('fontSize') + +size.dataset.size)) });
+  } else if (e.target.closest('#focus-toggle')) {
+    settings.set({ focusMode: !settings.get('focusMode') });
+  } else {
+    const b = e.target.closest('.seg button');
+    if (!b) return;
+    const key = b.parentElement.dataset.key;
+    settings.set({ [key]: key === 'lineSpacing' ? +b.dataset.v : b.dataset.v });
+  }
+  applyDisplay();
+  syncDisplayPanel();
+  state.curSpan?.scrollIntoView({ block: 'center' }); // layout changed: keep the current sentence in view
 });
 document.addEventListener('click', (e) => {
   if (!e.target.closest('#font-pop, #font-btn')) $('#font-pop').hidden = true;
 });
-function setFont(px) {
-  settings.set({ fontSize: px });
-  document.documentElement.style.setProperty('--font-size', px + 'px');
-  $('#font-size-label').textContent = px + 'px';
-}
-setFont(settings.get('fontSize'));
 
 // ---------- Lock screen / headset controls ----------
 function setMediaSession(doc) {
@@ -605,7 +672,10 @@ function releaseWake() {
   state.wakeLock = null;
 }
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') saveDoc();
+  if (document.visibilityState === 'hidden') {
+    flushListening();
+    saveDoc();
+  }
   else if (state.player?.playing) keepAwake();
 });
 
@@ -761,8 +831,16 @@ async function fillSettings() {
   $('#s-openai-model').value = s.openaiModel;
   $('#s-openai-instructions').value = s.openaiInstructions;
 
+  const langOpts = OCR_LANGS.map(([c, n]) => `<option value="${c}">${n}</option>`).join('');
+  $('#s-ocr-1').innerHTML = langOpts;
+  $('#s-ocr-2').innerHTML = `<option value="">None</option>` + langOpts;
+  const [l1 = 'eng', l2 = ''] = String(s.ocrLangs || 'eng').split('+');
+  $('#s-ocr-1').value = l1;
+  $('#s-ocr-2').value = l2;
+
   $('#s-cache').checked = s.cacheAudio;
   $('#s-msg').textContent = '';
+  $('#s-backup-msg').textContent = '';
   audioCache.count().then((n) => ($('#s-cache-count').textContent = `${n} clip${n === 1 ? '' : 's'} saved`));
 }
 
@@ -780,6 +858,7 @@ function readSettings() {
     openaiModel: $('#s-openai-model').value,
     openaiInstructions: $('#s-openai-instructions').value,
     cacheAudio: $('#s-cache').checked,
+    ocrLangs: [...new Set([$('#s-ocr-1').value, $('#s-ocr-2').value].filter(Boolean))].join('+') || 'eng',
   });
 }
 
@@ -845,6 +924,91 @@ sd.addEventListener('click', async (e) => {
   previewPlayer.play(0);
 });
 sd.addEventListener('close', () => previewPlayer?.destroy());
+
+// ---------- Backup & restore ----------
+function backupMsg(text, error = false) {
+  const el = $('#s-backup-msg');
+  el.classList.toggle('error', error);
+  el.textContent = text;
+}
+
+$('#s-export').addEventListener('click', async () => {
+  try {
+    const backup = await buildBackup({ includeKeys: $('#s-export-keys').checked });
+    const url = URL.createObjectURL(new Blob([JSON.stringify(backup)], { type: 'application/json' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `voice-reader-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    backupMsg(`Saved ${backup.docs.length} document${backup.docs.length === 1 ? '' : 's'}.`);
+  } catch (e) {
+    backupMsg('Couldn’t create the backup: ' + e.message, true);
+  }
+});
+
+$('#s-restore').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    let json;
+    try {
+      json = JSON.parse(await file.text());
+    } catch {
+      throw new Error('That file isn’t a Voice Reader backup.');
+    }
+    const applySettings = confirm('Also restore display and voice settings?');
+    const r = await restoreBackup(json, { applySettings });
+    applyDisplay();
+    await fillSettings();
+    const n = (k) => `${k} document${k === 1 ? '' : 's'}`;
+    backupMsg(`Restored ${n(r.added)}${r.updated ? `, updated ${r.updated}` : ''}.`);
+  } catch (err) {
+    backupMsg(err.message, true);
+  }
+});
+
+// ---------- Stats ----------
+function renderStats() {
+  const st = summarize();
+  const max = Math.max(60, ...st.week.map((d) => d.sec));
+  const bars = st.week.map((d) => `
+    <li class="${d.today ? 'today' : ''}">
+      <span class="v">${d.sec ? fmtTime(d.sec) : '0'}</span>
+      <span class="col"><i style="height:${d.sec ? Math.max(3, Math.round((d.sec / max) * 100)) : 0}%"></i></span>
+      <span class="d" aria-hidden="true">${esc(d.label[0].toUpperCase())}</span>
+      <span class="sr-only">${esc(d.label)}${d.today ? ' (today)' : ''}: ${d.sec ? fmtTime(d.sec) : 'no listening'}</span>
+    </li>`).join('');
+  const days = (n) => `${n} day${n === 1 ? '' : 's'}`;
+  const fmtDate = (k) => new Date(k + 'T00:00:00').toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+  $('#stats-body').innerHTML = `
+    <div class="stat-grid">
+      <div><b>${st.today ? fmtTime(st.today) : '0 min'}</b><span>Today</span></div>
+      <div><b>${st.weekTotal ? fmtTime(st.weekTotal) : '0 min'}</b><span>Last 7 days</span></div>
+      <div><b>${days(st.current)}</b><span>Current streak</span></div>
+      <div><b>${days(st.longest)}</b><span>Longest streak</span></div>
+      <div><b>${st.total ? fmtTime(st.total) : '0 min'}</b><span>Total listening</span></div>
+      <div><b>${st.finishedCount}</b><span>Books finished</span></div>
+    </div>
+    <h4>Last 7 days</h4>
+    <ol class="week-chart" aria-label="Listening time per day for the last 7 days">${bars}</ol>
+    <h4>Finished</h4>
+    ${st.recentFinished.length
+      ? `<ul class="plain-list">${st.recentFinished.map((f) => `<li><span>${esc(f.title)}</span><span class="sub">${esc(fmtDate(f.date))}</span></li>`).join('')}</ul>`
+      : '<p class="hint">Nothing finished yet. A book counts as finished when it reads to the end.</p>'}
+    <h4>Most listened</h4>
+    ${st.top.length
+      ? `<ul class="plain-list">${st.top.map((b) => `<li><span>${esc(b.title)}</span><span class="sub">${fmtTime(b.sec)}</span></li>`).join('')}</ul>`
+      : '<p class="hint">Start listening and your time per book shows up here.</p>'}
+    <p class="hint">Streaks count days with at least a minute of listening. Stats stay on this device and are included in backups.</p>`;
+}
+$('#open-stats').addEventListener('click', () => {
+  renderStats();
+  $('#stats-dialog').showModal();
+});
 
 // Settings changed while reading: rebuild the player so the new voice is used.
 sd.addEventListener('close', async () => {

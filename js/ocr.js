@@ -1,8 +1,21 @@
 // Text recognition for photos and scanned PDFs (Tesseract, runs on-device).
 // The engine (~7 MB) and English data (~3 MB) load on first use and are then cached.
 
+import { settings } from './settings.js';
+
 const base = new URL('../vendor/ocr/', import.meta.url).href;
+const CDN = (code) => `https://cdn.jsdelivr.net/npm/@tesseract.js-data/${code}/4.0.0_best_int/${code}.traineddata.gz`;
 let scriptP;
+
+// [code, name]. English is bundled with the app; the others download on first use.
+export const OCR_LANGS = [
+  ['eng', 'English'], ['fra', 'French'], ['deu', 'German'], ['spa', 'Spanish'], ['ita', 'Italian'],
+  ['por', 'Portuguese'], ['nld', 'Dutch'], ['pol', 'Polish'], ['swe', 'Swedish'], ['dan', 'Danish'],
+  ['nor', 'Norwegian'], ['fin', 'Finnish'], ['rus', 'Russian'], ['ukr', 'Ukrainian'], ['tur', 'Turkish'],
+  ['ell', 'Greek'], ['ara', 'Arabic'], ['hin', 'Hindi'], ['chi_sim', 'Chinese (Simplified)'],
+  ['jpn', 'Japanese'], ['kor', 'Korean'],
+];
+const langName = (code) => OCR_LANGS.find((l) => l[0] === code)?.[1] || code;
 
 function loadTesseract() {
   if (!scriptP) {
@@ -31,13 +44,42 @@ async function prepare(image) {
   return c;
 }
 
+// Language data for one non-bundled language, fetched from the CDN and kept in
+// Cache Storage so it only downloads once. (Tesseract's own langPath is a single
+// folder, but each CDN language lives in its own package, so we fetch them ourselves.)
+// Not named 'voice-reader-*': sw.js deletes those when it updates.
+async function langData(code) {
+  const url = code === 'eng' ? base + 'eng.traineddata.gz' : CDN(code);
+  try {
+    const cache = await caches.open('vr-ocr-data');
+    let res = await cache.match(url);
+    if (!res) {
+      res = await fetch(url);
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      await cache.put(url, res.clone()).catch(() => {});
+    }
+    return { code, data: new Uint8Array(await res.arrayBuffer()) };
+  } catch (e) {
+    console.warn('OCR data download failed', url, e);
+    throw new Error(`Couldn’t download the ${langName(code)} text data. Check your connection.`);
+  }
+}
+
 // Recognize a list of images (Blobs or canvases, or async functions returning one).
 // Returns one text string per image.
-export async function recognizeAll(images, onProgress) {
+export async function recognizeAll(images, onProgress, langs = settings.get('ocrLangs')) {
+  const codes = String(langs || 'eng').split('+').filter(Boolean);
+  if (!codes.length) codes.push('eng');
   onProgress?.('Loading text recognition…');
   await loadTesseract();
+  const bundled = codes.length === 1 && codes[0] === 'eng';
+  let data = [];
+  if (!bundled) {
+    onProgress?.(`Downloading ${codes.filter((c) => c !== 'eng').map(langName).join(' and ')} text data…`);
+    data = await Promise.all(codes.map(langData));
+  }
   let label = '';
-  const worker = await window.Tesseract.createWorker('eng', 1, {
+  const opts = {
     workerPath: base + 'worker.min.js',
     corePath: base,
     langPath: base,
@@ -46,7 +88,21 @@ export async function recognizeAll(images, onProgress) {
       if (m.status === 'recognizing text' && label) onProgress?.(`${label} ${Math.round(m.progress * 100)}%`);
       else if (m.status && m.status.includes('load')) onProgress?.('Preparing text recognition…');
     },
-  });
+  };
+  // The worker starts with the bundled English. Other languages are loaded from data we
+  // fetched ourselves, because Tesseract's langPath is a single folder for all languages
+  // (and each CDN language lives in its own folder). Starting from a working worker matters:
+  // creating it with no language leaves recognition broken.
+  const worker = await window.Tesseract.createWorker('eng', 1, opts);
+  if (!bundled) {
+    try {
+      await worker.loadLanguage(data);
+      await worker.initialize(codes.join('+'), 1);
+    } catch (e) {
+      await worker.terminate();
+      throw e;
+    }
+  }
   try {
     const out = [];
     for (let i = 0; i < images.length; i++) {

@@ -17,6 +17,9 @@
     <header class="topbar">
       <h1>Voice Reader</h1>
       <div class="actions">
+        <button class="icon-btn" id="open-stats" aria-label="Listening stats" title="Listening stats">
+          <svg viewBox="0 0 24 24"><path d="M5 20V11M12 20V4M19 20v-6"/></svg>
+        </button>
         <button class="icon-btn" id="open-settings" aria-label="Settings" title="Settings">
           <svg viewBox="0 0 24 24"><path d="M19.4 13a7.6 7.6 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.4 7.4 0 0 0-1.7-1L15 3h-4l-.4 2.9a7.4 7.4 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.6 7.6 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1a7.4 7.4 0 0 0 1.7 1L11 21h4l.4-2.9a7.4 7.4 0 0 0 1.7-1l2.5 1 2-3.5zM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z" transform="translate(-1 0)"/></svg>
         </button>
@@ -67,16 +70,49 @@
         <button class="icon-btn" id="bookmark-btn" aria-label="Bookmark this sentence" title="Bookmark this sentence">
           <svg viewBox="0 0 24 24"><path d="M6 4h12v17l-6-4.5L6 21z"/></svg>
         </button>
-        <button class="icon-btn" id="font-btn" aria-label="Text size" title="Text size">
+        <button class="icon-btn" id="font-btn" aria-label="Display options" title="Display options">
           <svg viewBox="0 0 24 24"><path d="M3 19 8 5l5 14M4.8 14h6.4M14 19l3.5-9 3.5 9M15.2 16h4.6"/></svg>
         </button>
       </div>
     </header>
 
-    <div id="font-pop" class="popover" hidden>
-      <button data-font="-2" aria-label="Smaller text">A−</button>
-      <span id="font-size-label"></span>
-      <button data-font="2" aria-label="Larger text">A+</button>
+    <div id="font-pop" class="popover display-pop" role="group" aria-label="Display options" hidden>
+      <div class="opt">
+        <span class="opt-label">Theme</span>
+        <div class="seg" data-key="theme">
+          <button data-v="auto">Auto</button><button data-v="light">Light</button><button data-v="sepia">Sepia</button><button data-v="dark">Dark</button>
+        </div>
+      </div>
+      <div class="opt">
+        <span class="opt-label">Font</span>
+        <div class="seg" data-key="font">
+          <button data-v="serif" class="f-serif">Serif</button><button data-v="sans" class="f-sans">Sans</button><button data-v="readable" class="f-readable">Readable</button>
+        </div>
+      </div>
+      <div class="opt">
+        <span class="opt-label">Text size</span>
+        <div class="size-row">
+          <button data-size="-2" aria-label="Smaller text">A−</button>
+          <span id="font-size-label"></span>
+          <button data-size="2" aria-label="Larger text">A+</button>
+        </div>
+      </div>
+      <div class="opt">
+        <span class="opt-label">Line spacing</span>
+        <div class="seg" data-key="lineSpacing">
+          <button data-v="1.4">Tight</button><button data-v="1.7">Normal</button><button data-v="2">Loose</button>
+        </div>
+      </div>
+      <div class="opt">
+        <span class="opt-label">Page width</span>
+        <div class="seg" data-key="pageWidth">
+          <button data-v="narrow">Narrow</button><button data-v="medium">Medium</button><button data-v="wide">Wide</button>
+        </div>
+      </div>
+      <div class="opt row-opt">
+        <span class="opt-label">Focus mode <small>dim all but the current paragraph</small></span>
+        <button id="focus-toggle" class="switch" role="switch" aria-checked="false" aria-label="Focus mode"><i></i></button>
+      </div>
     </div>
 
     <article id="text" class="text" tabindex="0"></article>
@@ -164,12 +200,32 @@
       </fieldset>
 
       <fieldset>
+        <legend>Scanning</legend>
+        <label>Language of the printed text <select id="s-ocr-1"></select></label>
+        <label>Second language (optional) <select id="s-ocr-2"></select></label>
+        <p class="hint">English is built in. Other languages download once (about 2–15 MB) and need an internet connection the first time; after that they work offline.</p>
+      </fieldset>
+
+      <fieldset>
         <legend>Saving money</legend>
         <label class="check"><input type="checkbox" id="s-cache"> Keep cloud audio on this device, so re-listening is free</label>
         <div class="row">
           <button type="button" class="btn small" id="s-clear-cache">Clear saved audio</button>
           <span class="hint" id="s-cache-count"></span>
         </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>Backup</legend>
+        <p class="hint">Save your documents, bookmarks, place in each book, settings and listening stats to a file, or merge a saved file back in. Saved cloud audio isn’t included.</p>
+        <label class="check"><input type="checkbox" id="s-export-keys"> Include API keys (anyone with the file can use them)</label>
+        <div class="row">
+          <button type="button" class="btn small" id="s-export">Export backup</button>
+          <label class="btn small file-btn">Restore from backup
+            <input type="file" id="s-restore" accept=".json,application/json" hidden>
+          </label>
+        </div>
+        <p class="hint" id="s-backup-msg" role="status"></p>
       </fieldset>
 
       <p class="hint">API keys are stored only in this browser on this device. They are sent only to the provider they belong to.</p>
@@ -179,6 +235,17 @@
         <button value="close" class="btn primary">Done</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- Stats -->
+  <dialog id="stats-dialog">
+    <div class="dialog-body stats">
+      <div class="dialog-head">
+        <h3>Listening stats</h3>
+        <button class="icon-btn" data-close aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+      </div>
+      <div id="stats-body"></div>
+    </div>
   </dialog>
 
   <!-- Free books -->

@@ -15,9 +15,17 @@ const DEFAULTS = {
   openaiInstructions: '',
   rate: 1,
   fontSize: 20,
-  theme: 'dark',
+  theme: 'auto', // 'auto' | 'light' | 'sepia' | 'dark'
+  font: 'serif', // 'serif' | 'sans' | 'readable'
+  lineSpacing: 1.7, // 1.4 | 1.7 | 2
+  pageWidth: 'wide', // 'narrow' | 'medium' | 'wide'
+  focusMode: false,
+  ocrLangs: 'eng', // Tesseract language codes joined with '+', e.g. 'eng+fra'
   cacheAudio: true,
 };
+
+export const DEFAULTS_KEYS = Object.keys(DEFAULTS);
+export const SECRET_KEYS = ['elevenKey', 'openaiKey'];
 
 let current = { ...DEFAULTS, ...safeParse(localStorage.getItem(KEY)) };
 

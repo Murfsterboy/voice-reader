@@ -5,7 +5,7 @@ A personal read-aloud app that runs in the browser and installs to your tablet's
 ## Features
 
 - **Import:** PDF, ePub, Word (.docx), HTML, plain text and Markdown. You can also paste text, or share text from another Android app once the app is installed.
-- **Scan pages:** take photos of printed pages, or import a scanned PDF, and the text is recognized on your device. Several photos picked together become one document, with the pages in the order you picked them. The recognition engine (about 10 MB) downloads the first time you use it and then works offline.
+- **Scan pages:** take photos of printed pages, or import a scanned PDF, and the text is recognized on your device. Several photos picked together become one document, with the pages in the order you picked them. The recognition engine (about 10 MB) downloads the first time you use it and then works offline. English is built in. In Settings → Scanning you can choose one or two of 20 more languages (French, German, Spanish, Russian, Arabic, Hindi, Chinese, Japanese, Korean and others); each downloads once (about 2–15 MB) and then works offline.
 - **Free books:** search Project Gutenberg's 70,000+ public-domain classics and add one with a single tap. If Project Gutenberg can't be reached, the app uses the Internet Archive's copy. If both fail, **Get the file** opens the book's page so you can download it and import it.
 - **Chapters:** taken from the ePub's contents list, the PDF's bookmarks, headings in Word or HTML files, or lines like "CHAPTER IV" in text. Open them from the ☰ button, see the current chapter under the progress bar, or set the sleep timer to **End of chapter**.
 - **Bookmarks and notes:** the bookmark button saves the sentence being read, with an optional note. Bookmarked sentences are underlined in the text. The ☰ panel lists your bookmarks to jump back to, and **Copy all notes** copies them as text.
@@ -16,10 +16,13 @@ A personal read-aloud app that runs in the browser and installs to your tablet's
   - Set a default voice in Settings, and override it for any document from the menu at the top of the reader.
 - **Reading:** the current sentence is highlighted and the page scrolls along. Tap any sentence to jump there. Your place is saved for each document.
 - **Controls:** play/pause, previous/next sentence, a position slider with time left, speed from 0.75× to 3×, a sleep timer, text size, and lock-screen and headset buttons.
+- **Display:** the **Aa** button sets the theme (Auto, Light, Sepia, Dark), font (Serif, Sans, or a Readable system font with wider spacing), text size, line spacing and page width. **Focus mode** dims every paragraph except the one being read.
+- **Listening stats:** the bar-chart button in the library shows time listened today and this week, your daily streak, total time, books finished and your most-listened books. Finished books get a tag in the library.
+- **Backup:** Settings → Backup saves your documents, bookmarks, place, settings and stats to a file and merges it back later, on this device or another. API keys are left out unless you tick the box.
 - **Saves money:** audio from the cloud voices is kept on your device, so re-listening to a passage costs nothing. Playback starts with a short request so it begins quickly, and the next part loads while the current one plays.
 - **Works offline:** once installed, the app and your library work without internet. Only the cloud voices need a connection.
 
-Everything stays on your device: documents in IndexedDB, and settings and API keys in localStorage. Keys are sent only to the provider they belong to.
+Everything stays on your device: documents in IndexedDB, and settings, API keys and listening stats in localStorage. Keys are sent only to the provider they belong to.
 
 ## Getting keys
 
@@ -47,7 +50,7 @@ Then open the link in Chrome on the tablet, open the ⋮ menu and choose **Add t
 ## Notes and limitations
 
 - Android may stop the free device voice when the screen turns off, so the app keeps the screen on while it reads with that voice. Cloud voices keep playing with the screen off.
-- Text recognition is English-only and works best on clear, flat, well-lit photos. Handwriting won't come out well.
+- Text recognition works best on clear, flat, well-lit photos. Handwriting won't come out well.
 - The free-book sources weren't tested against the live sites, because they were blocked from the build environment. If both are unavailable, use **Get the file**.
 - Web links can't be fetched directly, because the browser blocks requests to other websites. Copy the article text and paste or share it instead.
 
@@ -59,13 +62,16 @@ js/app.js                  library, reader, controls, settings
 js/player.js               device-voice player and cloud-audio player
 js/engines.js              ElevenLabs / OpenAI API calls
 js/importers.js            PDF, ePub, docx, HTML and photo text extraction, plus chapter detection
-js/ocr.js                  on-device text recognition (Tesseract)
+js/ocr.js                  on-device text recognition (Tesseract) and scan languages
 js/books.js                free-book search and download (Gutendex, Project Gutenberg, Internet Archive)
 js/text.js                 paragraph and sentence splitting
 js/db.js                   IndexedDB storage and audio cache
+js/display.js              theme, font, spacing and focus-mode options
+js/stats.js                listening time, streaks and finished books
+js/backup.js               export and merge-restore of documents, settings and stats
 sw.js                      offline cache
 vendor/                    pdf.js 4.10 (Apache-2.0), JSZip 3.10 (MIT), mammoth 1.13 (BSD-2),
-                           tesseract.js 5.1 + English data (Apache-2.0)
+                           tesseract.js 5.1 + English data (Apache-2.0); other scan languages load from the jsDelivr CDN
 ```
 
 When you change any file, bump `VERSION` in `sw.js` so installed copies pick up the update.
