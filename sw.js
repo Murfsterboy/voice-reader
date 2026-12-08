@@ -2,7 +2,7 @@
 // served cache-first and refreshed in the background. API calls to voice
 // providers are cross-origin and never touched.
 
-const VERSION = 'v1';
+const VERSION = 'v2';
 const CACHE = `voice-reader-${VERSION}`;
 const SHELL = [
   './',
@@ -10,6 +10,8 @@ const SHELL = [
   'styles.css',
   'manifest.webmanifest',
   'js/app.js',
+  'js/books.js',
+  'js/ocr.js',
   'js/db.js',
   'js/engines.js',
   'js/importers.js',

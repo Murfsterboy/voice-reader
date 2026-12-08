@@ -29,6 +29,15 @@
         <svg viewBox="0 0 24 24"><path d="M12 3v12m0-12 4.5 4.5M12 3 7.5 7.5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
         Import file
       </label>
+      <label class="big-btn">
+        <input type="file" id="scan-input" accept="image/*" multiple hidden>
+        <svg viewBox="0 0 24 24"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2M8 9h8M8 12h8M8 15h5"/></svg>
+        Scan pages
+      </label>
+      <button class="big-btn" id="books-btn">
+        <svg viewBox="0 0 24 24"><path d="M4 5h4v15H4zM10 5h4v15h-4zM16.5 5.5l3.8-1 3.2 14.5-3.8 1z" transform="translate(-1 0)"/></svg>
+        Free books
+      </button>
       <button class="big-btn" id="paste-btn">
         <svg viewBox="0 0 24 24"><path d="M9 4h6v3H9zM7 5H5v16h14V5h-2M8 11h8M8 15h8M8 19h5"/></svg>
         Paste text
@@ -39,7 +48,7 @@
     <ul id="book-list" class="book-list"></ul>
     <div id="empty" class="empty" hidden>
       <p><strong>No documents yet.</strong></p>
-      <p>Import a PDF, ePub, Word document, web page (.html) or text file, or paste text, and it will be read aloud.</p>
+      <p>Import a PDF, ePub, Word document, web page (.html) or text file, scan printed pages with your camera, pick a free classic, or paste text, and it will be read aloud.</p>
     </div>
   </section>
 
@@ -52,6 +61,12 @@
       <h2 id="reader-title" class="title"></h2>
       <div class="actions">
         <select id="book-engine" aria-label="Voice for this document" title="Voice for this document"></select>
+        <button class="icon-btn" id="contents-btn" aria-label="Contents and bookmarks" title="Contents and bookmarks">
+          <svg viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01"/></svg>
+        </button>
+        <button class="icon-btn" id="bookmark-btn" aria-label="Bookmark this sentence" title="Bookmark this sentence">
+          <svg viewBox="0 0 24 24"><path d="M6 4h12v17l-6-4.5L6 21z"/></svg>
+        </button>
         <button class="icon-btn" id="font-btn" aria-label="Text size" title="Text size">
           <svg viewBox="0 0 24 24"><path d="M3 19 8 5l5 14M4.8 14h6.4M14 19l3.5-9 3.5 9M15.2 16h4.6"/></svg>
         </button>
@@ -72,6 +87,7 @@
         <input type="range" id="progress" min="0" max="0" value="0" aria-label="Position in document">
         <span id="time-left" title="Estimated time left"></span>
       </div>
+      <p id="chapter-label" class="chapter-label"></p>
       <p id="player-msg" class="player-msg" role="status"></p>
       <div class="controls">
         <button class="pill" id="sleep-btn" title="Sleep timer">
@@ -161,6 +177,59 @@
 
       <div class="dialog-actions">
         <button value="close" class="btn primary">Done</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Free books -->
+  <dialog id="books-dialog">
+    <div class="dialog-body">
+      <div class="dialog-head">
+        <h3>Free classic books</h3>
+        <button class="icon-btn" data-close aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+      </div>
+      <form id="books-search" class="search-row">
+        <input id="books-q" type="search" placeholder="Search title or author, e.g. Austen" autocomplete="off">
+        <button class="btn primary">Search</button>
+      </form>
+      <p class="hint" id="books-status" role="status"></p>
+      <ul id="books-list" class="result-list"></ul>
+    </div>
+  </dialog>
+
+  <!-- Contents & bookmarks -->
+  <dialog id="panel" class="side">
+    <div class="dialog-body">
+      <div class="dialog-head">
+        <div class="tabs" role="tablist">
+          <button role="tab" data-tab="contents" aria-selected="true">Contents</button>
+          <button role="tab" data-tab="bookmarks" aria-selected="false">Bookmarks</button>
+        </div>
+        <button class="icon-btn" data-close aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+      </div>
+      <div id="tab-contents">
+        <ol id="chapter-list" class="chapter-list"></ol>
+        <p class="hint" id="no-chapters" hidden>No chapters were found in this document.</p>
+      </div>
+      <div id="tab-bookmarks" hidden>
+        <ul id="bookmark-list" class="bookmark-list"></ul>
+        <p class="hint" id="no-bookmarks" hidden>No bookmarks yet. Tap the bookmark button at the top while reading to save your place, with an optional note.</p>
+        <button class="btn small" id="copy-notes" hidden>Copy all notes</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Bookmark / note editor -->
+  <dialog id="bm-dialog">
+    <form method="dialog" class="dialog-body">
+      <h3 id="bm-title">Bookmark</h3>
+      <blockquote id="bm-quote" class="quote"></blockquote>
+      <textarea id="bm-note" rows="4" placeholder="Add a note (optional)"></textarea>
+      <div class="dialog-actions">
+        <button value="delete" class="btn danger" id="bm-delete">Delete</button>
+        <span class="spacer"></span>
+        <button value="cancel" class="btn">Cancel</button>
+        <button value="save" class="btn primary">Save</button>
       </div>
     </form>
   </dialog>

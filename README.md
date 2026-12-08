@@ -4,7 +4,11 @@ A personal read-aloud app that runs in the browser and installs to your tablet's
 
 ## Features
 
-- **Import:** PDF (with a text layer), ePub, Word (.docx), HTML, plain text and Markdown. You can also paste text, or share text from another Android app once the app is installed.
+- **Import:** PDF, ePub, Word (.docx), HTML, plain text and Markdown. You can also paste text, or share text from another Android app once the app is installed.
+- **Scan pages:** take photos of printed pages, or import a scanned PDF, and the text is recognized on your device. Several photos picked together become one document, with the pages in the order you picked them. The recognition engine (about 10 MB) downloads the first time you use it and then works offline.
+- **Free books:** search Project Gutenberg's 70,000+ public-domain classics and add one with a single tap. If Project Gutenberg can't be reached, the app uses the Internet Archive's copy. If both fail, **Get the file** opens the book's page so you can download it and import it.
+- **Chapters:** taken from the ePub's contents list, the PDF's bookmarks, headings in Word or HTML files, or lines like "CHAPTER IV" in text. Open them from the ☰ button, see the current chapter under the progress bar, or set the sleep timer to **End of chapter**.
+- **Bookmarks and notes:** the bookmark button saves the sentence being read, with an optional note. Bookmarked sentences are underlined in the text. The ☰ panel lists your bookmarks to jump back to, and **Copy all notes** copies them as text.
 - **Voices: free or premium, chosen per document**
   - *Device voice:* free, works offline, highlights word by word.
   - *ElevenLabs:* uses your own API key. You can use any voice on your account, including cloned ones.
@@ -43,7 +47,8 @@ Then open the link in Chrome on the tablet, open the ⋮ menu and choose **Add t
 ## Notes and limitations
 
 - Android may stop the free device voice when the screen turns off, so the app keeps the screen on while it reads with that voice. Cloud voices keep playing with the screen off.
-- Scanned PDFs (images with no text layer) can't be read yet. Adding text recognition (OCR) would be the next step.
+- Text recognition is English-only and works best on clear, flat, well-lit photos. Handwriting won't come out well.
+- The free-book sources weren't tested against the live sites, because they were blocked from the build environment. If both are unavailable, use **Get the file**.
 - Web links can't be fetched directly, because the browser blocks requests to other websites. Copy the article text and paste or share it instead.
 
 ## Project layout
@@ -53,11 +58,14 @@ index.html, styles.css     UI
 js/app.js                  library, reader, controls, settings
 js/player.js               device-voice player and cloud-audio player
 js/engines.js              ElevenLabs / OpenAI API calls
-js/importers.js            PDF, ePub, docx and HTML text extraction
+js/importers.js            PDF, ePub, docx, HTML and photo text extraction, plus chapter detection
+js/ocr.js                  on-device text recognition (Tesseract)
+js/books.js                free-book search and download (Gutendex, Project Gutenberg, Internet Archive)
 js/text.js                 paragraph and sentence splitting
 js/db.js                   IndexedDB storage and audio cache
 sw.js                      offline cache
-vendor/                    pdf.js 4.10 (Apache-2.0), JSZip 3.10 (MIT), mammoth 1.13 (BSD-2)
+vendor/                    pdf.js 4.10 (Apache-2.0), JSZip 3.10 (MIT), mammoth 1.13 (BSD-2),
+                           tesseract.js 5.1 + English data (Apache-2.0)
 ```
 
 When you change any file, bump `VERSION` in `sw.js` so installed copies pick up the update.

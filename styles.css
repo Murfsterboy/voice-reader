@@ -65,6 +65,7 @@ select {
 
 /* Library */
 .add-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding: 4px 16px 8px; }
+@media (min-width: 640px) { .add-row { grid-template-columns: repeat(4, 1fr); } }
 .big-btn {
   display: flex; align-items: center; justify-content: center; gap: 10px;
   padding: 16px; border-radius: var(--radius); border: 1px solid var(--line);
@@ -168,3 +169,41 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
 @media (min-width: 700px) {
   .text { padding: 16px 48px 60px; }
 }
+
+/* Headings & bookmarks in the text */
+.text p.heading { font-family: system-ui, sans-serif; font-weight: 700; font-size: 1.15em; margin: 1.6em 0 0.8em; }
+.s.bm { text-decoration: underline dotted var(--accent); text-decoration-thickness: 2px; text-underline-offset: 4px; }
+.s.bm::before { content: ''; display: inline-block; width: 7px; height: 11px; margin-right: 4px; background: var(--accent);
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 72%, 0 100%); vertical-align: 0.1em; }
+#bookmark-btn.on svg { fill: var(--accent); stroke: var(--accent); }
+.chapter-label { margin: 2px 0 0; text-align: center; font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chapter-label:empty { display: none; }
+
+/* Dialog extras */
+.dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.search-row { display: flex; gap: 8px; }
+.search-row input { flex: 1; }
+.spacer { flex: 1; }
+.dialog-actions { align-items: center; }
+.btn.danger { color: var(--danger); }
+.quote { margin: 0; padding: 8px 12px; border-left: 3px solid var(--accent); color: var(--muted); font-family: Georgia, serif; max-height: 30vh; overflow: auto; }
+.result-list, .bookmark-list, .chapter-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; max-height: 60vh; overflow: auto; }
+.result-list li { display: flex; align-items: center; gap: 12px; padding: 10px 12px; background: var(--surface-2); border-radius: 12px; }
+.result-list .meta { flex: 1; min-width: 0; }
+.result-list .name { font-weight: 600; }
+.result-list .sub { color: var(--muted); font-size: 13px; }
+.result-list .err { color: var(--danger); font-size: 13px; }
+.result-list a { color: var(--accent); }
+.chapter-list li, .bookmark-list li { padding: 10px 12px; border-radius: 10px; cursor: pointer; background: var(--surface-2); }
+.chapter-list li.on { outline: 2px solid var(--accent); }
+.chapter-list li .pct, .bookmark-list .sub { color: var(--muted); font-size: 13px; }
+.chapter-list li { display: flex; justify-content: space-between; gap: 10px; }
+.bookmark-list li { display: grid; gap: 4px; }
+.bookmark-list .q { font-family: Georgia, serif; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.bookmark-list .note { white-space: pre-wrap; }
+.bookmark-list .row { justify-content: space-between; }
+.tabs { display: flex; gap: 4px; background: var(--surface-2); border-radius: 12px; padding: 4px; }
+.tabs button { border: 0; background: transparent; padding: 8px 14px; border-radius: 9px; cursor: pointer; font-weight: 600; color: var(--muted); }
+.tabs button[aria-selected='true'] { background: var(--surface); color: var(--text); }
+dialog.side { margin-right: 0; margin-top: 0; height: 100vh; max-height: 100vh; border-radius: 18px 0 0 18px; width: min(440px, 100vw); }
+dialog.side .result-list, dialog.side .chapter-list, dialog.side .bookmark-list { max-height: calc(100vh - 130px); }

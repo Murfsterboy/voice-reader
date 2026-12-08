@@ -1,5 +1,6 @@
 import { docs, audioCache } from './db.js';
-import { importFile, ACCEPT } from './importers.js';
+import { importFile, importImages, isImage, ACCEPT } from './importers.js';
+import { searchBooks, downloadBook } from './books.js';
 import { buildSentences, paragraphsFromPlainText } from './text.js';
 import { settings, ENGINE_LABELS, engineReady } from './settings.js';
 import {
@@ -19,7 +20,9 @@ const state = {
   saveTimer: null,
   sleepTimer: null,
   sleepEnds: 0,
+  sleepAt: null, // sentence index to stop at ("end of chapter")
   wakeLock: null,
+  chapterIdx: -1,
 };
 
 // ---------- Theme ----------
@@ -80,9 +83,19 @@ async function renderLibrary() {
   }
 }
 
-async function addDoc(title, paragraphs) {
+async function addDoc(title, paragraphs, chapters = []) {
   const sentences = buildSentences(paragraphs);
-  if (!sentences.length) throw new Error('No readable text found. (Scanned PDFs without a text layer can’t be read yet.)');
+  if (!sentences.length) throw new Error('No readable text found in this file.');
+  // Chapters arrive as paragraph indices; store them as sentence indices.
+  const seen = new Set();
+  const chapterList = [];
+  for (const c of chapters) {
+    const i = sentences.findIndex((s) => s.p >= c.para);
+    if (i < 0 || seen.has(i)) continue;
+    seen.add(i);
+    chapterList.push({ title: c.title, i });
+  }
+  chapterList.sort((a, b) => a.i - b.i);
   const doc = {
     id: uid(),
     title: title || 'Untitled',
@@ -90,33 +103,127 @@ async function addDoc(title, paragraphs) {
     chars: sentences.reduce((n, s) => n + s.t.length + 1, 0),
     pos: 0,
     engine: null,
+    chapters: chapterList,
+    bookmarks: [],
     createdAt: Date.now(),
   };
   await docs.put(doc);
   return doc;
 }
 
+function setStatus(msg, error = false) {
+  const status = $('#import-status');
+  status.classList.toggle('error', error);
+  status.textContent = msg;
+}
+
 $('#file-input').accept = ACCEPT;
 $('#file-input').addEventListener('change', async (e) => {
   const files = Array.from(e.target.files);
   e.target.value = '';
-  const status = $('#import-status');
+  // Several photos picked together are pages of one document.
+  if (files.length > 1 && files.every(isImage)) return importScans(files);
   let last;
+  let failed = false;
   for (const file of files) {
-    status.classList.remove('error');
-    status.textContent = `Importing ${file.name}…`;
+    setStatus(`Importing ${file.name}…`);
     try {
-      const { title, paragraphs } = await importFile(file, (m) => (status.textContent = `${file.name}: ${m}`));
-      last = await addDoc(title, paragraphs);
-      status.textContent = '';
+      const r = await importFile(file, (m) => setStatus(`${file.name}: ${m}`));
+      last = await addDoc(r.title, r.paragraphs, r.chapters);
     } catch (err) {
       console.error(err);
-      status.classList.add('error');
-      status.textContent = err.message;
+      failed = true;
+      setStatus(`${file.name}: ${err.message}`, true);
     }
   }
+  if (!failed) setStatus('');
   await renderLibrary();
   if (files.length === 1 && last) openDoc(last.id);
+});
+
+async function importScans(files) {
+  try {
+    const r = await importImages(files, (m) => setStatus(m));
+    const doc = await addDoc(r.title, r.paragraphs, r.chapters);
+    setStatus('');
+    await renderLibrary();
+    openDoc(doc.id);
+  } catch (err) {
+    console.error(err);
+    setStatus(err.message.includes('No readable text') ? 'No text was found in those photos. Try a sharper, well-lit photo taken straight on.' : err.message, true);
+  }
+}
+$('#scan-input').addEventListener('change', (e) => {
+  const files = Array.from(e.target.files);
+  e.target.value = '';
+  if (files.length) importScans(files);
+});
+
+// ---------- Free books ----------
+const booksDialog = $('#books-dialog');
+let booksLoaded = false;
+$('#books-btn').addEventListener('click', () => {
+  booksDialog.showModal();
+  if (!booksLoaded) runBookSearch('');
+});
+$('#books-search').addEventListener('submit', (e) => {
+  e.preventDefault();
+  runBookSearch($('#books-q').value.trim());
+});
+
+async function runBookSearch(q) {
+  const status = $('#books-status');
+  const list = $('#books-list');
+  status.classList.remove('error');
+  status.textContent = q ? `Searching for “${q}”…` : 'Loading popular books…';
+  list.innerHTML = '';
+  try {
+    const { results, source } = await searchBooks(q);
+    booksLoaded = true;
+    status.textContent = results.length
+      ? `${q ? 'Results' : 'Most popular'} from ${source}`
+      : `Nothing found for “${q}”. Try just the author’s surname or one word of the title.`;
+    for (const b of results) {
+      const li = document.createElement('li');
+      li.innerHTML = `
+        <div class="meta">
+          <div class="name">${esc(b.title)}</div>
+          <div class="sub">${esc(b.author)}</div>
+          <div class="err" hidden></div>
+        </div>
+        <button class="btn small primary">Add</button>`;
+      const btn = li.querySelector('button');
+      btn.addEventListener('click', () => addFreeBook(b, li, btn));
+      list.appendChild(li);
+    }
+  } catch (err) {
+    status.classList.add('error');
+    status.textContent = err.message;
+  }
+}
+
+async function addFreeBook(book, li, btn) {
+  const err = li.querySelector('.err');
+  err.hidden = true;
+  btn.disabled = true;
+  const label = btn.textContent;
+  try {
+    const r = await downloadBook(book, (m) => (btn.textContent = m.replace(/…$/, '').split(' ')[0] + '…'));
+    const doc = await addDoc(r.title, r.paragraphs, r.chapters);
+    booksDialog.close();
+    await renderLibrary();
+    openDoc(doc.id);
+  } catch (e) {
+    err.hidden = false;
+    err.innerHTML = esc(e.message) + (e.pageUrl ? ` <a href="${esc(e.pageUrl)}" target="_blank" rel="noopener">Get the file</a>` : '');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
+
+document.addEventListener('click', (e) => {
+  if (e.target.closest('[data-close]')) e.target.closest('dialog').close();
 });
 
 $('#paste-btn').addEventListener('click', async () => {
@@ -147,10 +254,13 @@ function renderText(doc) {
   state.spans = [];
   let p = null;
   let lastP = -1;
+  const chapterStarts = new Set((doc.chapters || []).map((c) => c.i));
   const frag = document.createDocumentFragment();
   doc.sentences.forEach((s, i) => {
     if (s.p !== lastP) {
       p = document.createElement('p');
+      // A short paragraph that starts a chapter is its heading.
+      if (chapterStarts.has(i) && s.t.length <= 120 && doc.sentences[i + 1]?.p !== s.p) p.className = 'heading';
       frag.appendChild(p);
       lastP = s.p;
     } else {
@@ -164,6 +274,20 @@ function renderText(doc) {
     state.spans.push(span);
   });
   article.appendChild(frag);
+  markBookmarks();
+}
+
+function markBookmarks() {
+  const marked = new Set((state.doc.bookmarks || []).map((b) => b.i));
+  state.spans.forEach((span, i) => span.classList.toggle('bm', marked.has(i)));
+  updateBookmarkButton();
+}
+
+function updateBookmarkButton() {
+  const i = state.player?.index ?? state.doc?.pos;
+  const on = !!state.doc?.bookmarks?.some((b) => b.i === i);
+  $('#bookmark-btn').classList.toggle('on', on);
+  $('#bookmark-btn').setAttribute('aria-label', on ? 'Edit bookmark' : 'Bookmark this sentence');
 }
 
 $('#text').addEventListener('click', (e) => {
@@ -211,7 +335,31 @@ function updateProgress(i) {
   for (let k = i; k < n; k++) remaining += doc.sentences[k].t.length + 1;
   $('#time-left').textContent = fmtDuration(remaining / (CHARS_PER_SEC * settings.get('rate')));
   doc.pos = i;
+  updateChapter(i);
+  updateBookmarkButton();
+  if (state.sleepAt !== null && i >= state.sleepAt && state.player?.playing) {
+    state.player.pause();
+    clearSleep();
+  }
   scheduleSave();
+}
+
+function chapterAt(i) {
+  const ch = state.doc?.chapters || [];
+  let k = -1;
+  for (let j = 0; j < ch.length && ch[j].i <= i; j++) k = j;
+  return k;
+}
+
+function updateChapter(i) {
+  const k = chapterAt(i);
+  if (k === state.chapterIdx) return;
+  state.chapterIdx = k;
+  const ch = state.doc.chapters || [];
+  $('#chapter-label').textContent = k >= 0 ? ch[k].title : '';
+  if ('mediaSession' in navigator && navigator.mediaSession.metadata) {
+    navigator.mediaSession.metadata.album = k >= 0 ? ch[k].title : '';
+  }
 }
 
 function scheduleSave() {
@@ -283,7 +431,10 @@ async function openDoc(id) {
   const doc = await docs.get(id);
   if (!doc) return;
   doc.openedAt = Date.now();
+  doc.chapters ||= [];
+  doc.bookmarks ||= [];
   state.doc = doc;
+  state.chapterIdx = -2;
   history.pushState({ doc: id }, '', '#' + id);
   $('#library').hidden = true;
   $('#reader').hidden = false;
@@ -366,11 +517,19 @@ $('#rate-btn').addEventListener('click', () =>
 );
 
 $('#sleep-btn').addEventListener('click', () =>
-  openSheet('Sleep timer', [[0, 'Off'], [5, '5 min'], [15, '15 min'], [30, '30 min'], [45, '45 min'], [60, '60 min'], [90, '90 min']],
-    state.sleepEnds ? -1 : 0,
+  openSheet('Sleep timer',
+    [[0, 'Off'], ...(state.doc?.chapters?.length ? [['ch', 'End of chapter']] : []), [5, '5 min'], [15, '15 min'], [30, '30 min'], [45, '45 min'], [60, '60 min'], [90, '90 min']],
+    state.sleepAt !== null ? 'ch' : state.sleepEnds ? -1 : 0,
     (m) => {
       clearSleep();
       if (!m) return;
+      if (m === 'ch') {
+        const ch = state.doc.chapters;
+        const k = chapterAt(state.player.index);
+        state.sleepAt = ch[k + 1]?.i ?? state.doc.sentences.length;
+        $('#sleep-label').textContent = 'Chapter';
+        return;
+      }
       state.sleepEnds = Date.now() + m * 60000;
       state.sleepTimer = setInterval(tickSleep, 1000);
       tickSleep();
@@ -390,6 +549,7 @@ function tickSleep() {
 function clearSleep() {
   clearInterval(state.sleepTimer);
   state.sleepEnds = 0;
+  state.sleepAt = null;
   $('#sleep-label').textContent = 'Off';
 }
 
@@ -447,6 +607,127 @@ function releaseWake() {
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') saveDoc();
   else if (state.player?.playing) keepAwake();
+});
+
+// ---------- Contents & bookmarks ----------
+const panel = $('#panel');
+
+function pct(i) {
+  return Math.round((i / Math.max(1, state.doc.sentences.length - 1)) * 100) + '%';
+}
+
+function jumpTo(i) {
+  state.lastUserScroll = 0;
+  state.player.seek(i);
+  if (!state.player.playing) highlight(i);
+  state.spans[i]?.scrollIntoView({ block: 'center' });
+}
+
+function showTab(name) {
+  for (const b of panel.querySelectorAll('[role=tab]')) b.setAttribute('aria-selected', String(b.dataset.tab === name));
+  $('#tab-contents').hidden = name !== 'contents';
+  $('#tab-bookmarks').hidden = name !== 'bookmarks';
+}
+panel.querySelector('.tabs').addEventListener('click', (e) => {
+  const tab = e.target.closest('[data-tab]');
+  if (tab) showTab(tab.dataset.tab);
+});
+
+function renderPanel() {
+  const doc = state.doc;
+  const cur = chapterAt(state.player.index);
+  const ol = $('#chapter-list');
+  ol.innerHTML = '';
+  $('#no-chapters').hidden = doc.chapters.length > 0;
+  doc.chapters.forEach((c, k) => {
+    const li = document.createElement('li');
+    if (k === cur) li.className = 'on';
+    li.innerHTML = `<span>${esc(c.title)}</span><span class="pct">${pct(c.i)}</span>`;
+    li.addEventListener('click', () => {
+      panel.close();
+      jumpTo(c.i);
+    });
+    ol.appendChild(li);
+  });
+
+  const ul = $('#bookmark-list');
+  ul.innerHTML = '';
+  const bms = [...doc.bookmarks].sort((a, b) => a.i - b.i);
+  $('#no-bookmarks').hidden = bms.length > 0;
+  $('#copy-notes').hidden = bms.length === 0;
+  for (const b of bms) {
+    const k = chapterAt(b.i);
+    const li = document.createElement('li');
+    li.innerHTML = `
+      <div class="q">“${esc(doc.sentences[b.i]?.t || '')}”</div>
+      ${b.note ? `<div class="note">${esc(b.note)}</div>` : ''}
+      <div class="row"><span class="sub">${k >= 0 ? esc(doc.chapters[k].title) + ' · ' : ''}${pct(b.i)}</span>
+      <button class="btn small" data-edit>${b.note ? 'Edit note' : 'Add note'}</button></div>`;
+    li.addEventListener('click', (e) => {
+      panel.close();
+      if (e.target.closest('[data-edit]')) return editBookmark(b.i);
+      jumpTo(b.i);
+    });
+    ul.appendChild(li);
+  }
+}
+
+$('#contents-btn').addEventListener('click', () => {
+  renderPanel();
+  showTab(state.doc.chapters.length || !state.doc.bookmarks.length ? 'contents' : 'bookmarks');
+  panel.showModal();
+  panel.querySelector('#chapter-list li.on')?.scrollIntoView({ block: 'center' });
+});
+
+$('#bookmark-btn').addEventListener('click', () => editBookmark(state.player.index));
+
+let editingIndex = null;
+function editBookmark(i) {
+  const existing = state.doc.bookmarks.find((b) => b.i === i);
+  editingIndex = i;
+  $('#bm-title').textContent = existing ? 'Edit bookmark' : 'Add bookmark';
+  $('#bm-quote').textContent = state.doc.sentences[i].t;
+  $('#bm-note').value = existing?.note || '';
+  $('#bm-delete').hidden = !existing;
+  $('#bm-dialog').showModal();
+}
+
+$('#bm-dialog').addEventListener('close', () => {
+  const action = $('#bm-dialog').returnValue;
+  const i = editingIndex;
+  if (i === null || !state.doc) return;
+  const list = state.doc.bookmarks;
+  const at = list.findIndex((b) => b.i === i);
+  if (action === 'save') {
+    const note = $('#bm-note').value.trim();
+    if (at >= 0) list[at].note = note;
+    else list.push({ i, note, createdAt: Date.now() });
+  } else if (action === 'delete' && at >= 0) {
+    list.splice(at, 1);
+  } else {
+    return;
+  }
+  markBookmarks();
+  saveDoc();
+});
+
+$('#copy-notes').addEventListener('click', async () => {
+  const doc = state.doc;
+  const lines = [doc.title, ''];
+  for (const b of [...doc.bookmarks].sort((a, c) => a.i - c.i)) {
+    const k = chapterAt(b.i);
+    lines.push(`${k >= 0 ? doc.chapters[k].title + ' · ' : ''}${pct(b.i)}`);
+    lines.push(`“${doc.sentences[b.i].t}”`);
+    if (b.note) lines.push(b.note);
+    lines.push('');
+  }
+  try {
+    await navigator.clipboard.writeText(lines.join('\n'));
+    $('#copy-notes').textContent = 'Copied!';
+  } catch {
+    $('#copy-notes').textContent = 'Couldn’t copy';
+  }
+  setTimeout(() => ($('#copy-notes').textContent = 'Copy all notes'), 2000);
 });
 
 // ---------- Settings ----------
