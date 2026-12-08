@@ -20,6 +20,9 @@
         <button class="icon-btn" id="open-stats" aria-label="Listening stats" title="Listening stats">
           <svg viewBox="0 0 24 24"><path d="M5 20V11M12 20V4M19 20v-6"/></svg>
         </button>
+        <button class="icon-btn" id="sync-btn" aria-label="Sync with Google Drive" title="Sync with Google Drive" hidden>
+          <svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8M4 4v4h4M4 13a8 8 0 0 0 14.3 4.9L20 16M20 20v-4h-4"/></svg>
+        </button>
         <button class="icon-btn" id="open-settings" aria-label="Settings" title="Settings">
           <svg viewBox="0 0 24 24"><path d="M19.4 13a7.6 7.6 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.4 7.4 0 0 0-1.7-1L15 3h-4l-.4 2.9a7.4 7.4 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.6 7.6 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1a7.4 7.4 0 0 0 1.7 1L11 21h4l.4-2.9a7.4 7.4 0 0 0 1.7-1l2.5 1 2-3.5zM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z" transform="translate(-1 0)"/></svg>
         </button>
@@ -43,7 +46,7 @@
       </button>
       <button class="big-btn" id="paste-btn">
         <svg viewBox="0 0 24 24"><path d="M9 4h6v3H9zM7 5H5v16h14V5h-2M8 11h8M8 15h8M8 19h5"/></svg>
-        Paste text
+        Paste text or link
       </button>
     </div>
     <p class="hint" id="import-status" role="status"></p>
@@ -152,9 +155,9 @@
   <!-- Paste dialog -->
   <dialog id="paste-dialog">
     <form method="dialog" class="dialog-body">
-      <h3>Paste text</h3>
+      <h3>Paste text or a link</h3>
       <input id="paste-title" placeholder="Title (optional)" autocomplete="off">
-      <textarea id="paste-text" rows="10" placeholder="Paste or type anything here…"></textarea>
+      <textarea id="paste-text" rows="10" placeholder="Paste or type anything here, or paste a link to a web article to have it fetched and read…"></textarea>
       <div class="dialog-actions">
         <button value="cancel" class="btn">Cancel</button>
         <button value="ok" class="btn primary" id="paste-ok">Add</button>
@@ -226,6 +229,24 @@
           <button type="button" class="btn small" id="s-clear-cache">Clear saved audio</button>
           <span class="hint" id="s-cache-count"></span>
         </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>Google Drive sync</legend>
+        <p class="hint">Keeps your library, places, bookmarks, notes and stats the same on every device, using a private app folder in your Google Drive. API keys and downloaded audio aren’t synced.</p>
+        <label>Google client ID <input id="s-drive-client" autocomplete="off" placeholder="1234…apps.googleusercontent.com"></label>
+        <label class="check"><input type="checkbox" id="s-drive-auto"> Sync automatically while the app is open</label>
+        <div class="row">
+          <button type="button" class="btn small" id="s-drive-sync">Connect &amp; sync now</button>
+          <button type="button" class="btn small" id="s-drive-disconnect">Disconnect</button>
+        </div>
+        <p class="hint" id="s-drive-msg" role="status"></p>
+      </fieldset>
+
+      <fieldset>
+        <legend>Web articles</legend>
+        <p class="hint">Paste or share a link and the article is fetched and read. By default pages are fetched through Jina Reader (r.jina.ai), a free public service that sees the page address. For privacy you can run your own free helper; see the README.</p>
+        <label>Your article helper URL (optional) <input id="s-article-helper" autocomplete="off" placeholder="https://reader-helper.you.workers.dev"></label>
       </fieldset>
 
       <fieldset>

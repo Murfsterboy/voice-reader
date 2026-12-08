@@ -22,6 +22,13 @@ const DEFAULTS = {
   focusMode: false,
   ocrLangs: 'eng', // Tesseract language codes joined with '+', e.g. 'eng+fra'
   cacheAudio: true,
+  // Google Drive sync
+  driveClientId: '',
+  driveConnected: false,
+  driveAutoSync: true,
+  lastSync: 0,
+  // Web articles: optional own helper (workers/article-proxy.js)
+  articleHelper: '',
   // Second voice for quoted dialogue
   dialogueVoices: false,
   browserVoice2: '',

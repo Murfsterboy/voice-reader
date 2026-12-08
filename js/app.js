@@ -11,7 +11,9 @@ import { segmentRange, rangeStatus, getJob, startJob, deleteRange, estimate } fr
 import { applyDisplay } from './display.js';
 import { OCR_LANGS } from './ocr.js';
 import { addListening, markFinished, loadStats, summarize, fmtTime } from './stats.js';
-import { buildBackup, restoreBackup } from './backup.js';
+import { buildBackup, restoreBackup, recordDeletion } from './backup.js';
+import { findArticleUrl, fetchArticle } from './articles.js';
+import * as drive from './sync.js';
 
 const $ = (sel) => document.querySelector(sel);
 const CHARS_PER_SEC = 15; // rough speaking speed at 1x, for "time left"
@@ -83,6 +85,8 @@ async function renderLibrary() {
       e.stopPropagation();
       if (!confirm(`Delete “${d.title}”?`)) return;
       await docs.delete(d.id);
+      recordDeletion(d.id);
+      scheduleSync();
       renderLibrary();
     });
     ul.appendChild(li);
@@ -165,6 +169,24 @@ $('#scan-input').addEventListener('change', (e) => {
   if (files.length) importScans(files);
 });
 
+// ---------- Web articles ----------
+async function importArticle(url, title = '') {
+  if ($('#library').hidden) history.back();
+  setStatus('Fetching the article…');
+  try {
+    const a = await fetchArticle(url, (m) => setStatus(m));
+    const doc = await addDoc(title || a.title, a.paragraphs, a.chapters);
+    doc.sourceUrl = url;
+    await docs.put(doc);
+    setStatus('');
+    await renderLibrary();
+    openDoc(doc.id);
+  } catch (e) {
+    console.error(e);
+    setStatus(e.message, true);
+  }
+}
+
 // ---------- Free books ----------
 const booksDialog = $('#books-dialog');
 let booksLoaded = false;
@@ -246,6 +268,8 @@ $('#paste-dialog').addEventListener('close', async () => {
   if ($('#paste-dialog').returnValue !== 'ok') return;
   const text = $('#paste-text').value;
   if (!text.trim()) return;
+  const link = findArticleUrl(text);
+  if (link) return importArticle(link, $('#paste-title').value.trim());
   const paragraphs = paragraphsFromPlainText(text);
   const title = $('#paste-title').value.trim() || paragraphs[0].slice(0, 60);
   const doc = await addDoc(title, paragraphs, chaptersFromText(paragraphs));
@@ -382,7 +406,10 @@ function scheduleSave() {
 }
 function saveDoc() {
   clearTimeout(state.saveTimer);
-  if (state.doc) docs.put(state.doc).catch(console.error);
+  if (!state.doc) return Promise.resolve();
+  state.doc.updatedAt = Date.now();
+  scheduleSync();
+  return docs.put(state.doc).catch(console.error);
 }
 
 // ---------- Listening stats ----------
@@ -508,14 +535,25 @@ async function openDoc(id) {
   state.chapterIdx = -2;
   state.lastCounted = -1;
   history.pushState({ doc: id }, '', '#' + id);
-  $('#library').hidden = true;
-  $('#reader').hidden = false;
+  const token = (state.openToken = (state.openToken || 0) + 1);
   $('#reader-title').textContent = doc.title;
-  document.title = doc.title + ' · Voice Reader';
   renderText(doc);
   fillEngineSelect();
   $('#rate-label').textContent = settings.get('rate') + '×';
+  // Show the reader only once its player is ready, so every button works at once.
   await makePlayer();
+  if (token !== state.openToken || location.hash !== '#' + id) {
+    // Back was pressed (or another document opened) while loading.
+    if (token === state.openToken) {
+      state.player?.destroy();
+      state.player = null;
+      state.doc = null;
+    }
+    return;
+  }
+  $('#library').hidden = true;
+  $('#reader').hidden = false;
+  document.title = doc.title + ' · Voice Reader';
   state.lastUserScroll = 0;
   highlight(doc.pos);
   requestAnimationFrame(() => state.spans[doc.pos]?.scrollIntoView({ block: 'center' }));
@@ -770,7 +808,7 @@ $('#contents-btn').addEventListener('click', () => {
   panel.querySelector('#chapter-list li.on')?.scrollIntoView({ block: 'center' });
 });
 
-$('#bookmark-btn').addEventListener('click', () => editBookmark(state.player.index));
+$('#bookmark-btn').addEventListener('click', () => state.player && editBookmark(state.player.index));
 
 let editingIndex = null;
 function editBookmark(i) {
@@ -981,6 +1019,105 @@ $('#dl-delete').addEventListener('click', async () => {
   refreshDl();
 });
 
+// ---------- Google Drive sync ----------
+let syncTimer = null;
+let lastSyncError = '';
+
+function updateSyncButton(busy = false) {
+  const btn = $('#sync-btn');
+  btn.hidden = !drive.isConfigured();
+  btn.classList.toggle('busy', busy);
+  btn.classList.toggle('ok', !busy && drive.hasToken() && !lastSyncError);
+  btn.classList.toggle('attention', !busy && (!!lastSyncError || (settings.get('driveConnected') && !drive.hasToken())));
+  const last = settings.get('lastSync');
+  btn.title = lastSyncError || (last ? `Synced ${new Date(last).toLocaleString()}. Tap to sync now.` : 'Sync with Google Drive');
+}
+
+function showDriveStatus(msg) {
+  const el = $('#s-drive-msg');
+  if (!el) return;
+  const last = settings.get('lastSync');
+  el.classList.toggle('error', !!lastSyncError && !msg);
+  el.textContent = msg || lastSyncError || (drive.hasToken()
+    ? `Connected. ${last ? 'Last synced ' + new Date(last).toLocaleString() + '.' : ''}`
+    : settings.get('driveConnected') ? 'Tap “Connect & sync now” to sign in again for this session.' : 'Not connected.');
+}
+
+// Automatic sync after changes, once signed in for this session.
+function scheduleSync(delay = 15000) {
+  if (!drive.hasToken() || !settings.get('driveAutoSync')) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => runSync(false), delay);
+}
+
+async function runSync(interactive) {
+  clearTimeout(syncTimer);
+  updateSyncButton(true);
+  try {
+    const r = await drive.syncNow({
+      interactive,
+      // Write the open document first so its latest place and bookmarks are included.
+      beforeUpload: async () => {
+        if (!state.doc) return;
+        const fresh = await docs.get(state.doc.id);
+        if (!fresh) return closeReaderAfterRemoteDelete();
+        const marks = new Map(fresh.bookmarks.map((b) => [b.i, b]));
+        for (const b of state.doc.bookmarks) if (!marks.has(b.i) || (b.note || '').length > (marks.get(b.i).note || '').length) marks.set(b.i, b);
+        state.doc.bookmarks = [...marks.values()].sort((a, b) => a.i - b.i);
+        await docs.put(state.doc);
+        markBookmarks();
+      },
+    });
+    lastSyncError = '';
+    const parts = [];
+    if (r.added) parts.push(`${r.added} new`);
+    if (r.updated) parts.push(`${r.updated} updated`);
+    if (r.removed) parts.push(`${r.removed} removed`);
+    showDriveStatus(`Synced just now${parts.length ? ' — ' + parts.join(', ') : ''}.`);
+    if (!$('#library').hidden) {
+      if ($('#import-status').classList.contains('error')) setStatus('');
+      renderLibrary();
+    }
+    return r;
+  } catch (e) {
+    console.warn('Sync failed', e);
+    lastSyncError = e.message;
+    showDriveStatus();
+    if (interactive && !$('#library').hidden) setStatus(e.message, true);
+  } finally {
+    updateSyncButton(false);
+  }
+}
+
+// Another device deleted the open document: close it without saving it back.
+function closeReaderAfterRemoteDelete() {
+  if ($('#reader').hidden || !state.doc) return;
+  stopListening();
+  state.player?.destroy();
+  state.doc = null;
+  history.back();
+}
+
+$('#sync-btn').addEventListener('click', () => runSync(true));
+$('#s-drive-sync').addEventListener('click', async () => {
+  readSettings();
+  if (!drive.isConfigured()) return showDriveStatus('Add your Google client ID first; the README explains how to get one.');
+  showDriveStatus('Syncing…');
+  await runSync(true);
+  updateSyncButton();
+});
+$('#s-drive-disconnect').addEventListener('click', () => {
+  drive.disconnect();
+  lastSyncError = '';
+  showDriveStatus('Disconnected. Your Drive copy is kept; connect again any time.');
+  updateSyncButton();
+});
+setInterval(() => scheduleSync(0), 10 * 60 * 1000);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && drive.hasToken() && settings.get('driveAutoSync')) runSync(false);
+});
+updateSyncButton();
+
 // ---------- Settings ----------
 const sd = $('#settings-dialog');
 
@@ -1028,6 +1165,10 @@ async function fillSettings() {
   $('#s-ocr-2').value = l2;
 
   $('#s-cache').checked = s.cacheAudio;
+  $('#s-drive-client').value = s.driveClientId;
+  $('#s-drive-auto').checked = s.driveAutoSync;
+  $('#s-article-helper').value = s.articleHelper;
+  showDriveStatus();
   $('#s-msg').textContent = '';
   $('#s-backup-msg').textContent = '';
   audioCache.count().then((n) => ($('#s-cache-count').textContent = `${n} clip${n === 1 ? '' : 's'} saved`));
@@ -1053,6 +1194,9 @@ function readSettings() {
     openaiModel: $('#s-openai-model').value,
     openaiInstructions: $('#s-openai-instructions').value,
     cacheAudio: $('#s-cache').checked,
+    driveClientId: $('#s-drive-client').value.trim(),
+    driveAutoSync: $('#s-drive-auto').checked,
+    articleHelper: $('#s-article-helper').value.trim().replace(/\/$/, ''),
     ocrLangs: [...new Set([$('#s-ocr-1').value, $('#s-ocr-2').value].filter(Boolean))].join('+') || 'eng',
   });
 }
@@ -1064,6 +1208,7 @@ $('#open-settings').addEventListener('click', async () => {
 sd.addEventListener('change', readSettings);
 sd.addEventListener('close', () => {
   readSettings();
+  updateSyncButton();
   renderLibrary();
 });
 
@@ -1245,6 +1390,11 @@ if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
   if (q.has('text') || q.has('title')) {
     history.replaceState(null, '', location.pathname);
     const text = [q.get('text'), q.get('url')].filter(Boolean).join('\n\n');
+    const link = findArticleUrl(text);
+    if (link) {
+      await renderLibrary();
+      return importArticle(link);
+    }
     if (text.trim()) {
       const paragraphs = paragraphsFromPlainText(text);
       const doc = await addDoc(q.get('title') || paragraphs[0].slice(0, 60), paragraphs, chaptersFromText(paragraphs)).catch(() => null);

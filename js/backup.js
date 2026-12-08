@@ -5,6 +5,21 @@ import { docs } from './db.js';
 import { settings, DEFAULTS_KEYS, SECRET_KEYS } from './settings.js';
 import { loadStats, saveStats, mergeStats } from './stats.js';
 
+// Deleted documents are remembered (id -> time) so sync doesn't bring them back.
+const DELETED_KEY = 'voice-reader-deleted';
+export function loadDeleted() {
+  try {
+    return JSON.parse(localStorage.getItem(DELETED_KEY)) || {};
+  } catch {
+    return {};
+  }
+}
+export function recordDeletion(id) {
+  const d = loadDeleted();
+  d[id] = Date.now();
+  localStorage.setItem(DELETED_KEY, JSON.stringify(d));
+}
+
 export async function buildBackup({ includeKeys = false } = {}) {
   const s = settings.all();
   if (!includeKeys) for (const k of SECRET_KEYS) delete s[k];
@@ -16,10 +31,12 @@ export async function buildBackup({ includeKeys = false } = {}) {
     docs: (await docs.all()).map(({ offlineAudio, ...d }) => d),
     settings: s,
     stats: loadStats(),
+    deleted: loadDeleted(),
   };
 }
 
-const stamp = (d) => d.openedAt || d.createdAt || 0;
+// Most recent change: reading position and bookmarks update updatedAt.
+const stamp = (d) => Math.max(d.updatedAt || 0, d.openedAt || 0, d.createdAt || 0);
 
 // Union by sentence index; on conflict keep the longer note.
 function mergeBookmarks(a = [], b = []) {
@@ -47,16 +64,36 @@ export async function restoreBackup(json, { applySettings = false } = {}) {
   let added = 0;
   let updated = 0;
   let unchanged = 0;
+  let removed = 0;
+
+  // Deletions: union both lists; a deletion wins unless the document changed after it.
+  const deleted = { ...loadDeleted() };
+  for (const [id, t] of Object.entries(json.deleted || {})) {
+    if (typeof t === 'number' && !(deleted[id] >= t)) deleted[id] = t;
+  }
+  localStorage.setItem(DELETED_KEY, JSON.stringify(deleted));
+  for (const [id, t] of Object.entries(deleted)) {
+    const local = existing.get(id);
+    if (local && stamp(local) <= t) {
+      await docs.delete(id);
+      existing.delete(id);
+      removed++;
+    }
+  }
+
   for (const incoming of json.docs) {
     if (!incoming || typeof incoming.id !== 'string' || !Array.isArray(incoming.sentences)) continue;
+    if (deleted[incoming.id] >= stamp(incoming)) continue;
+    const { offlineAudio, ...clean } = incoming;
     const local = existing.get(incoming.id);
     if (!local) {
-      await docs.put({ chapters: [], bookmarks: [], ...incoming });
+      await docs.put({ chapters: [], bookmarks: [], ...clean });
       added++;
       continue;
     }
     const useIncoming = stamp(incoming) > stamp(local);
-    const base = useIncoming ? incoming : local;
+    // Keep this device's downloaded-audio flag whichever copy wins.
+    const base = useIncoming ? { ...clean, offlineAudio: local.offlineAudio } : local;
     const other = useIncoming ? local : incoming;
     const { list, changed } = mergeBookmarks(base.bookmarks, other.bookmarks);
     if (!useIncoming && !changed) {
@@ -80,5 +117,5 @@ export async function restoreBackup(json, { applySettings = false } = {}) {
     }
   }
   if (Object.keys(patch).length) settings.set(patch);
-  return { added, updated, unchanged, settingsApplied: Object.keys(patch).length > 0 };
+  return { added, updated, unchanged, removed, settingsApplied: Object.keys(patch).length > 0 };
 }

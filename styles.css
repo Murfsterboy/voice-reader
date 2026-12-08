@@ -295,3 +295,9 @@ dialog.side .result-list, dialog.side .chapter-list, dialog.side .bookmark-list 
 .bar.big > i { transition: width 0.3s; }
 .hint.flush { margin: 4px 0; }
 .tag.offline { background: var(--accent); color: var(--accent-ink); }
+
+/* Sync button */
+#sync-btn.busy svg { animation: spin 1.2s linear infinite; }
+#sync-btn.ok svg { stroke: var(--accent); }
+#sync-btn.attention { position: relative; }
+#sync-btn.attention::after { content: ''; position: absolute; top: 9px; right: 9px; width: 8px; height: 8px; border-radius: 50%; background: var(--danger); }
