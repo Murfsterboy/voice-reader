@@ -19,6 +19,8 @@ A personal read-aloud app that runs in the browser and installs to your tablet's
 - **Display:** the **Aa** button sets the theme (Auto, Light, Sepia, Dark), font (Serif, Sans, or a Readable system font with wider spacing), text size, line spacing and page width. **Focus mode** dims every paragraph except the one being read.
 - **Listening stats:** the bar-chart button in the library shows time listened today and this week, your daily streak, total time, books finished and your most-listened books. Finished books get a tag in the library.
 - **Backup:** Settings → Backup saves your documents, bookmarks, place, settings and stats to a file and merges it back later, on this device or another. API keys are left out unless you tick the box.
+- **Dialogue voice:** turn it on in Settings and quoted speech (“…”, ‘…’, "…" or '…') is read in a second voice, while narration keeps the main voice. It works with device, ElevenLabs and OpenAI voices.
+- **Download audio:** the cloud button in the reader downloads the whole book, the rest of it, or the current chapter ahead of time. Before you start it shows the characters, estimated cost and storage space. Downloaded audio plays offline, a book whose audio is fully downloaded gets an "Offline audio" tag in the library, and you can delete the downloaded audio at any time.
 - **Saves money:** audio from the cloud voices is kept on your device, so re-listening to a passage costs nothing. Playback starts with a short request so it begins quickly, and the next part loads while the current one plays.
 - **Works offline:** once installed, the app and your library work without internet. Only the cloud voices need a connection.
 
@@ -64,6 +66,8 @@ js/engines.js              ElevenLabs / OpenAI API calls
 js/importers.js            PDF, ePub, docx, HTML and photo text extraction, plus chapter detection
 js/ocr.js                  on-device text recognition (Tesseract) and scan languages
 js/books.js                free-book search and download (Gutendex, Project Gutenberg, Internet Archive)
+js/segments.js             splits a book into audio parts and detects dialogue
+js/download.js             download audio ahead of time
 js/text.js                 paragraph and sentence splitting
 js/db.js                   IndexedDB storage and audio cache
 js/display.js              theme, font, spacing and focus-mode options

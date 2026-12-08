@@ -1,5 +1,5 @@
 import { docs, audioCache } from './db.js';
-import { importFile, importImages, isImage, ACCEPT } from './importers.js';
+import { importFile, importImages, isImage, chaptersFromText, ACCEPT } from './importers.js';
 import { searchBooks, downloadBook } from './books.js';
 import { buildSentences, paragraphsFromPlainText } from './text.js';
 import { settings, ENGINE_LABELS, engineReady } from './settings.js';
@@ -7,6 +7,7 @@ import {
   createCloudProvider, getBrowserVoices, elevenlabs, ELEVEN_MODELS, OPENAI_VOICES, OPENAI_MODELS,
 } from './engines.js';
 import { BrowserPlayer, CloudPlayer } from './player.js';
+import { segmentRange, rangeStatus, getJob, startJob, deleteRange, estimate } from './download.js';
 import { applyDisplay } from './display.js';
 import { OCR_LANGS } from './ocr.js';
 import { addListening, markFinished, loadStats, summarize, fmtTime } from './stats.js';
@@ -70,7 +71,7 @@ async function renderLibrary() {
     li.innerHTML = `
       <div class="cover" style="background:hsl(${hue(d.title)} 45% 42%)">${esc(d.title.trim()[0] || '?').toUpperCase()}</div>
       <div class="meta">
-        <div class="name">${esc(d.title)}${finished[d.id] ? ' <span class="tag">Finished</span>' : ''}</div>
+        <div class="name">${esc(d.title)}${finished[d.id] ? ' <span class="tag">Finished</span>' : ''}${d.offlineAudio ? ' <span class="tag offline">Offline audio</span>' : ''}${getJob(d.id)?.state === 'running' ? ` <span class="tag">Downloading ${Math.round((getJob(d.id).done / Math.max(1, getJob(d.id).total)) * 100)}%</span>` : ''}</div>
         <div class="sub">${pct}% · ${engine} · ${fmtDuration(d.chars / CHARS_PER_SEC).replace(' left', '')}</div>
         <div class="bar"><i style="width:${pct}%"></i></div>
       </div>
@@ -247,7 +248,7 @@ $('#paste-dialog').addEventListener('close', async () => {
   if (!text.trim()) return;
   const paragraphs = paragraphsFromPlainText(text);
   const title = $('#paste-title').value.trim() || paragraphs[0].slice(0, 60);
-  const doc = await addDoc(title, paragraphs);
+  const doc = await addDoc(title, paragraphs, chaptersFromText(paragraphs));
   await renderLibrary();
   openDoc(doc.id);
 });
@@ -443,19 +444,39 @@ async function makePlayer() {
     onState: setPlayState,
   };
   const rate = settings.get('rate');
+  const vs = await voiceSetup(engine);
+  state.engine = engine;
+  state.voices = vs;
   if (engine === 'browser') {
-    const voices = await getBrowserVoices();
-    const voice = voices.find((v) => v.voiceURI === settings.get('browserVoice')) || null;
-    state.player = new BrowserPlayer(doc.sentences, cb, { voice, rate });
+    state.player = new BrowserPlayer(doc.sentences, cb, { ...vs, rate });
   } else {
-    state.player = new CloudPlayer(doc.sentences, cb, { provider: createCloudProvider(engine), rate });
+    state.player = new CloudPlayer(doc.sentences, cb, { ...vs, rate, chapters: doc.chapters });
   }
   state.player.index = doc.pos;
+  updateDlButton();
   setPlayState('paused');
   const wanted = doc.engine || settings.get('defaultEngine');
   if (wanted !== engine) {
     $('#player-msg').textContent = `${ENGINE_LABELS[wanted]} isn’t set up yet, so the device voice is used. Add a key in Settings.`;
   }
+}
+
+// Voices for an engine, including the optional second voice for dialogue.
+async function voiceSetup(engine, { forceDialogue = false } = {}) {
+  const s = settings.all();
+  const wantDialogue = forceDialogue || s.dialogueVoices;
+  if (engine === 'browser') {
+    const all = await getBrowserVoices();
+    const n = all.find((v) => v.voiceURI === s.browserVoice) || null;
+    const d = all.find((v) => v.voiceURI === s.browserVoice2) || null;
+    const dialogue = wantDialogue && !!d && d !== n;
+    return { voices: { n, d: dialogue ? d : n }, dialogue };
+  }
+  const first = engine === 'elevenlabs' ? s.elevenVoice : s.openaiVoice;
+  const second = engine === 'elevenlabs' ? s.elevenVoice2 : s.openaiVoice2;
+  const dialogue = wantDialogue && !!second && second !== first;
+  const n = createCloudProvider(engine);
+  return { providers: { n, d: dialogue ? createCloudProvider(engine, { voice: second }) : n }, dialogue };
 }
 
 function fillEngineSelect() {
@@ -800,6 +821,166 @@ $('#copy-notes').addEventListener('click', async () => {
   setTimeout(() => ($('#copy-notes').textContent = 'Copy all notes'), 2000);
 });
 
+// ---------- Download audio ----------
+const dlDialog = $('#dl-dialog');
+let dlRangeName = 'all';
+
+const voiceKey = () => (state.voices?.providers ? `${state.voices.providers.n.cacheId}#${state.voices.providers.d.cacheId}` : '');
+
+function updateDlButton() {
+  const btn = $('#dl-btn');
+  const job = state.doc && getJob(state.doc.id);
+  btn.classList.toggle('busy', job?.state === 'running');
+  btn.classList.toggle('ready', !!state.doc?.offlineAudio && state.doc.offlineAudio === voiceKey());
+}
+
+function dlSentenceRange() {
+  const n = state.doc.sentences.length;
+  const i = state.player.index;
+  if (dlRangeName === 'rest') return [i, n];
+  if (dlRangeName === 'chapter') {
+    const ch = state.doc.chapters;
+    const k = chapterAt(i);
+    return [k >= 0 ? ch[k].i : 0, ch[k + 1]?.i ?? n];
+  }
+  return [0, n];
+}
+
+const fmtMB = (b) => (b >= 1e9 ? (b / 1e9).toFixed(1) + ' GB' : Math.max(1, Math.round(b / 1e6)) + ' MB');
+
+async function refreshDl() {
+  const doc = state.doc;
+  if (!doc || !dlDialog.open) return;
+  const engine = state.engine;
+  if (engine === 'browser') {
+    $('#dl-cloud').hidden = true;
+    $('#dl-voice').textContent = 'This document uses your device voice, which already works offline, so there’s nothing to download. Downloading is for ElevenLabs and OpenAI voices.';
+    return;
+  }
+  $('#dl-cloud').hidden = false;
+  const s = settings.all();
+  const mainName = engine === 'elevenlabs' ? s.elevenVoiceName || 'ElevenLabs voice' : s.openaiVoice;
+  const dlgName = engine === 'elevenlabs' ? s.elevenVoice2Name : s.openaiVoice2;
+  $('#dl-voice').textContent = `${ENGINE_LABELS[engine]} · ${mainName}${state.voices.dialogue ? ` · dialogue: ${dlgName}` : ''}`;
+  for (const b of $('#dl-range').children) {
+    b.setAttribute('aria-pressed', String(b.dataset.range === dlRangeName));
+    if (b.dataset.range === 'chapter') b.hidden = !doc.chapters.length;
+  }
+
+  const plan = state.player.plan;
+  const providers = state.voices.providers;
+  const [from, to] = dlSentenceRange();
+  const [k0, k1] = segmentRange(plan, from, to);
+  const job = getJob(doc.id);
+  const running = job?.state === 'running';
+  const st = await rangeStatus(plan, providers, k0, k1);
+  if (state.doc !== doc || !dlDialog.open) return;
+  const pctDone = st.total ? Math.round((st.done / st.total) * 100) : 100;
+  $('#dl-bar').style.width = pctDone + '%';
+  const left = st.totalChars - st.doneChars;
+  $('#dl-status').textContent = running
+    ? `Downloading… ${st.done} of ${st.total} parts (${pctDone}%)`
+    : st.done === st.total
+      ? `All downloaded ✓ — ${st.total} part${st.total === 1 ? '' : 's'} on this device`
+      : `${st.done} of ${st.total} parts on this device (${pctDone}%)`;
+  $('#dl-error').textContent = job?.state === 'error' ? job.error : '';
+
+  if (left > 0) {
+    const e = estimate(engine, engine === 'openai' ? s.openaiModel : s.elevenModel, left);
+    let line = `Still to download: ${left.toLocaleString()} characters · about ${fmtDuration(e.sec).replace(' left', '')} of audio · about ${fmtMB(e.bytes)}`;
+    line += engine === 'openai' ? ` · ${e.cost} on your OpenAI account` : ' · counts against your ElevenLabs character quota';
+    $('#dl-estimate').textContent = line + '.';
+    if (engine === 'elevenlabs' && s.elevenKey) {
+      elevenlabs.usage(s.elevenKey).then((u) => {
+        if (!dlDialog.open) return;
+        const remaining = Math.max(0, u.limit - u.used);
+        $('#dl-estimate').textContent = line + ` (${remaining.toLocaleString()} left this month).` +
+          (remaining < left ? ' That’s not enough for all of it; it will stop when your quota runs out.' : '');
+      }).catch(() => {});
+    }
+    navigator.storage?.estimate?.().then(({ quota, usage }) => {
+      if (dlDialog.open && quota && quota - usage < e.bytes * 1.2) {
+        $('#dl-error').textContent = `Your device may not have enough free space for this (about ${fmtMB(quota - usage)} available to the app).`;
+      }
+    }).catch(() => {});
+  } else {
+    $('#dl-estimate').textContent = 'This part of the book will play offline, at no further cost.';
+  }
+
+  $('#dl-start').textContent = running ? 'Stop' : st.done === st.total ? 'Downloaded' : st.done ? 'Download the rest' : 'Download';
+  $('#dl-start').disabled = !running && st.done === st.total;
+  $('#dl-delete').disabled = running || st.done === 0;
+
+  // Remember whole-book downloads for the library's "Offline audio" tag.
+  if (!running && dlRangeName === 'all') {
+    const complete = st.done === st.total ? voiceKey() : null;
+    if ((doc.offlineAudio || null) !== complete) {
+      doc.offlineAudio = complete;
+      saveDoc();
+    }
+  }
+  updateDlButton();
+}
+
+$('#dl-btn').addEventListener('click', () => {
+  dlRangeName = 'all';
+  dlDialog.showModal();
+  refreshDl();
+});
+$('#dl-range').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-range]');
+  if (!b) return;
+  dlRangeName = b.dataset.range;
+  refreshDl();
+});
+
+let dlRefreshTimer = null;
+$('#dl-start').addEventListener('click', () => {
+  const doc = state.doc;
+  const job = getJob(doc.id);
+  if (job?.state === 'running') {
+    job.cancel();
+    return;
+  }
+  const plan = state.player.plan;
+  const providers = state.voices.providers;
+  const key = voiceKey();
+  const whole = dlRangeName === 'all';
+  const [k0, k1] = segmentRange(plan, ...dlSentenceRange());
+  $('#dl-error').textContent = '';
+  startJob(doc.id, {
+    plan, providers, k0, k1,
+    onUpdate: async (j) => {
+      if (state.doc?.id === doc.id) {
+        updateDlButton();
+        // Throttle the cache scan while parts are arriving.
+        if (j.state !== 'running') refreshDl();
+        else if (!dlRefreshTimer) dlRefreshTimer = setTimeout(() => { dlRefreshTimer = null; refreshDl(); }, 700);
+      }
+      if ($('#library').hidden === false) renderLibrary();
+      if (j.state === 'done' && whole) {
+        const d = await docs.get(doc.id);
+        if (d) {
+          d.offlineAudio = key;
+          await docs.put(d);
+          if (state.doc?.id === doc.id) state.doc.offlineAudio = key;
+          if (!$('#library').hidden) renderLibrary();
+        }
+      }
+    },
+  });
+  refreshDl();
+});
+
+$('#dl-delete').addEventListener('click', async () => {
+  if (!confirm('Delete the downloaded audio for this part of the book? You’d pay again to re-download it.')) return;
+  const [k0, k1] = segmentRange(state.player.plan, ...dlSentenceRange());
+  await deleteRange(state.player.plan, state.voices.providers, k0, k1);
+  state.doc.offlineAudio = null;
+  saveDoc();
+  refreshDl();
+});
+
 // ---------- Settings ----------
 const sd = $('#settings-dialog');
 
@@ -816,6 +997,12 @@ async function fillSettings() {
   $('#s-browser-voice').innerHTML = `<option value="">System default</option>` +
     sorted.map((v) => `<option value="${esc(v.voiceURI)}">${esc(v.name)} (${v.lang})${v.localService ? '' : ' · online'}</option>`).join('');
   $('#s-browser-voice').value = s.browserVoice;
+  $('#s-browser-voice2').innerHTML = $('#s-browser-voice').innerHTML.replace('System default', 'Choose a voice');
+  $('#s-browser-voice2').value = s.browserVoice2;
+  $('#s-dialogue').checked = s.dialogueVoices;
+  $('#s-eleven-voice2').innerHTML = s.elevenVoice2
+    ? `<option value="${esc(s.elevenVoice2)}">${esc(s.elevenVoice2Name || s.elevenVoice2)}</option>`
+    : `<option value="">Load voices first</option>`;
 
   $('#s-eleven-key').value = s.elevenKey;
   $('#s-eleven-voice').innerHTML = s.elevenVoice
@@ -827,6 +1014,8 @@ async function fillSettings() {
   $('#s-openai-key').value = s.openaiKey;
   $('#s-openai-voice').innerHTML = OPENAI_VOICES.map((v) => `<option>${v}</option>`).join('');
   $('#s-openai-voice').value = s.openaiVoice;
+  $('#s-openai-voice2').innerHTML = OPENAI_VOICES.map((v) => `<option>${v}</option>`).join('');
+  $('#s-openai-voice2').value = s.openaiVoice2;
   $('#s-openai-model').innerHTML = OPENAI_MODELS.map(([k, v]) => `<option value="${k}">${v}</option>`).join('');
   $('#s-openai-model').value = s.openaiModel;
   $('#s-openai-instructions').value = s.openaiInstructions;
@@ -846,7 +1035,13 @@ async function fillSettings() {
 
 function readSettings() {
   const ev = $('#s-eleven-voice');
+  const ev2 = $('#s-eleven-voice2');
   settings.set({
+    dialogueVoices: $('#s-dialogue').checked,
+    browserVoice2: $('#s-browser-voice2').value,
+    elevenVoice2: ev2.value,
+    elevenVoice2Name: ev2.selectedOptions[0]?.dataset.name || ev2.selectedOptions[0]?.textContent || '',
+    openaiVoice2: $('#s-openai-voice2').value,
     defaultEngine: $('#s-default-engine').value,
     browserVoice: $('#s-browser-voice').value,
     elevenKey: $('#s-eleven-key').value.trim(),
@@ -885,6 +1080,9 @@ $('#s-eleven-load').addEventListener('click', async () => {
       .map((v) => `<option value="${esc(v.id)}" data-name="${esc(v.name)}">${esc(v.name)}${v.detail ? ' — ' + esc(v.detail) : ''}</option>`)
       .join('');
     if (voices.some((v) => v.id === keep)) $('#s-eleven-voice').value = keep;
+    const keep2 = settings.get('elevenVoice2');
+    $('#s-eleven-voice2').innerHTML = `<option value="">Choose a voice</option>` + $('#s-eleven-voice').innerHTML;
+    $('#s-eleven-voice2').value = voices.some((v) => v.id === keep2) ? keep2 : '';
     readSettings();
     elevenlabs.usage(key).then((u) => {
       $('#s-eleven-usage').textContent = `${u.used.toLocaleString()} / ${u.limit.toLocaleString()} characters used this month (${u.tier})`;
@@ -903,8 +1101,10 @@ $('#s-clear-cache').addEventListener('click', async () => {
 
 let previewPlayer = null;
 sd.addEventListener('click', async (e) => {
-  const engine = e.target.dataset?.preview;
+  let engine = e.target.dataset?.preview;
   if (!engine) return;
+  const isDialogue = engine === 'dialogue';
+  if (isDialogue) engine = settings.get('defaultEngine');
   readSettings();
   previewPlayer?.destroy();
   const msg = $('#s-msg');
@@ -913,13 +1113,27 @@ sd.addEventListener('click', async (e) => {
     msg.textContent = engine === 'elevenlabs' ? 'Add your API key and pick a voice first.' : 'Add your API key first.';
     return;
   }
-  const sentences = [{ t: 'Hello! This is how your documents will sound with this voice.', p: 0 }];
   const cb = { onState: (s, m) => s === 'error' && (msg.textContent = m) };
-  if (engine === 'browser') {
-    const voice = (await getBrowserVoices()).find((v) => v.voiceURI === settings.get('browserVoice')) || null;
-    previewPlayer = new BrowserPlayer(sentences, cb, { voice, rate: settings.get('rate') });
+  const rate = settings.get('rate');
+  if (isDialogue) {
+    const vs = await voiceSetup(engine, { forceDialogue: true });
+    if (!vs.dialogue) {
+      msg.textContent = `Pick a dialogue voice for ${ENGINE_LABELS[engine]} that differs from its main voice.`;
+      return;
+    }
+    const sentences = [
+      { t: '“Is anyone there?” she called into the dark.', p: 0 },
+      { t: 'Nobody answered.', p: 0 },
+    ];
+    previewPlayer = engine === 'browser'
+      ? new BrowserPlayer(sentences, cb, { ...vs, rate })
+      : new CloudPlayer(sentences, cb, { ...vs, rate });
   } else {
-    previewPlayer = new CloudPlayer(sentences, cb, { provider: createCloudProvider(engine), rate: settings.get('rate') });
+    const sentences = [{ t: 'Hello! This is how your documents will sound with this voice.', p: 0 }];
+    const vs = await voiceSetup(engine);
+    previewPlayer = engine === 'browser'
+      ? new BrowserPlayer(sentences, cb, { voices: { n: vs.voices.n, d: vs.voices.n }, rate })
+      : new CloudPlayer(sentences, cb, { providers: { n: vs.providers.n, d: vs.providers.n }, rate });
   }
   previewPlayer.play(0);
 });
@@ -1033,7 +1247,7 @@ if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
     const text = [q.get('text'), q.get('url')].filter(Boolean).join('\n\n');
     if (text.trim()) {
       const paragraphs = paragraphsFromPlainText(text);
-      const doc = await addDoc(q.get('title') || paragraphs[0].slice(0, 60), paragraphs).catch(() => null);
+      const doc = await addDoc(q.get('title') || paragraphs[0].slice(0, 60), paragraphs, chaptersFromText(paragraphs)).catch(() => null);
       await renderLibrary();
       if (doc) return openDoc(doc.id);
     }

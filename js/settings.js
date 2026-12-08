@@ -22,6 +22,12 @@ const DEFAULTS = {
   focusMode: false,
   ocrLangs: 'eng', // Tesseract language codes joined with '+', e.g. 'eng+fra'
   cacheAudio: true,
+  // Second voice for quoted dialogue
+  dialogueVoices: false,
+  browserVoice2: '',
+  elevenVoice2: '',
+  elevenVoice2Name: '',
+  openaiVoice2: 'onyx',
 };
 
 export const DEFAULTS_KEYS = Object.keys(DEFAULTS);

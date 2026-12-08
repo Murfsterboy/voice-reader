@@ -67,6 +67,9 @@
         <button class="icon-btn" id="contents-btn" aria-label="Contents and bookmarks" title="Contents and bookmarks">
           <svg viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01"/></svg>
         </button>
+        <button class="icon-btn" id="dl-btn" aria-label="Download audio for offline listening" title="Download audio">
+          <svg viewBox="0 0 24 24"><path d="M7 18H6a4 4 0 0 1-.6-7.95A6 6 0 0 1 17.3 8.2 4.5 4.5 0 0 1 18 17.2M12 11v9m0 0-3-3m3 3 3-3"/></svg>
+        </button>
         <button class="icon-btn" id="bookmark-btn" aria-label="Bookmark this sentence" title="Bookmark this sentence">
           <svg viewBox="0 0 24 24"><path d="M6 4h12v17l-6-4.5L6 21z"/></svg>
         </button>
@@ -200,6 +203,16 @@
       </fieldset>
 
       <fieldset>
+        <legend>Dialogue voice</legend>
+        <label class="check"><input type="checkbox" id="s-dialogue"> Read quoted speech in a second voice</label>
+        <p class="hint">Narration uses the voice chosen above; anything inside quotation marks uses the voice below. Great for novels.</p>
+        <label>Device voice for dialogue <select id="s-browser-voice2"></select></label>
+        <label>ElevenLabs voice for dialogue <select id="s-eleven-voice2"><option value="">Load voices first</option></select></label>
+        <label>OpenAI voice for dialogue <select id="s-openai-voice2"></select></label>
+        <button type="button" class="btn small" data-preview="dialogue">Preview</button>
+      </fieldset>
+
+      <fieldset>
         <legend>Scanning</legend>
         <label>Language of the printed text <select id="s-ocr-1"></select></label>
         <label>Second language (optional) <select id="s-ocr-2"></select></label>
@@ -282,6 +295,34 @@
         <ul id="bookmark-list" class="bookmark-list"></ul>
         <p class="hint" id="no-bookmarks" hidden>No bookmarks yet. Tap the bookmark button at the top while reading to save your place, with an optional note.</p>
         <button class="btn small" id="copy-notes" hidden>Copy all notes</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Download audio -->
+  <dialog id="dl-dialog">
+    <div class="dialog-body">
+      <div class="dialog-head">
+        <h3>Download audio</h3>
+        <button class="icon-btn" data-close aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+      </div>
+      <p id="dl-voice" class="hint flush"></p>
+      <div id="dl-cloud">
+        <div class="seg dl-range" id="dl-range" role="group" aria-label="What to download">
+          <button data-range="all" aria-pressed="true">Whole book</button>
+          <button data-range="rest" aria-pressed="false">From here</button>
+          <button data-range="chapter" aria-pressed="false">This chapter</button>
+        </div>
+        <p id="dl-status" class="dl-status">Checking…</p>
+        <div class="bar big"><i id="dl-bar"></i></div>
+        <p id="dl-estimate" class="hint flush"></p>
+        <p id="dl-error" class="hint flush error" role="status"></p>
+        <div class="dialog-actions">
+          <button class="btn danger" id="dl-delete">Delete downloaded</button>
+          <span class="spacer"></span>
+          <button class="btn primary" id="dl-start">Download</button>
+        </div>
+        <p class="hint flush">Keep the app open while it downloads. You can carry on reading in the meantime.</p>
       </div>
     </div>
   </dialog>

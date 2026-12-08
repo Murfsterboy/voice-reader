@@ -3,10 +3,13 @@
 //   .index  .playing
 // Callbacks: onSentence(i), onWord(i, start, end), onState(state, message)
 // state is one of 'playing' | 'paused' | 'loading' | 'ended' | 'error'
+//
+// Both support a second voice for quoted dialogue (see segments.js).
 
 import { speakable } from './text.js';
 import { audioCache, sha256 } from './db.js';
 import { settings } from './settings.js';
+import { buildSegments, piecesBySentence } from './segments.js';
 
 class BasePlayer {
   constructor(sentences, cb) {
@@ -20,19 +23,19 @@ class BasePlayer {
     this.playing ? this.pause() : this.play(this.index);
   }
   emitSentence(i) {
-    if (i !== this.index) {
-      this.index = i;
-    }
+    this.index = i;
     this.cb.onSentence?.(i);
   }
 }
 
 // ---------- Device voices (Web Speech API) ----------
 export class BrowserPlayer extends BasePlayer {
-  constructor(sentences, cb, { voice, rate }) {
+  // voices: { n: narration voice, d: dialogue voice } (either may be null = system default)
+  constructor(sentences, cb, { voice, voices, rate, dialogue = false }) {
     super(sentences, cb);
-    this.voice = voice;
+    this.voices = voices || { n: voice || null, d: voice || null };
     this.rate = rate;
+    this.byS = piecesBySentence(sentences, dialogue);
   }
 
   play(i = this.index) {
@@ -41,34 +44,41 @@ export class BrowserPlayer extends BasePlayer {
     speechSynthesis.cancel();
     this.cb.onState?.('playing');
     // Chrome needs a tick after cancel() before speak() is reliable.
-    setTimeout(() => gen === this.gen && this.speak(i, gen), 60);
+    setTimeout(() => gen === this.gen && this.speak(i, 0, gen), 60);
   }
 
-  speak(i, gen) {
+  speak(i, k, gen) {
     if (i >= this.sentences.length) {
       this.playing = false;
       this.cb.onState?.('ended');
       return;
     }
-    this.emitSentence(i);
+    if (k === 0) this.emitSentence(i);
+    const piece = this.byS[i][k];
+    if (!piece) return this.speak(i + 1, 0, gen);
     const original = this.sentences[i].t;
-    const text = speakable(original);
-    if (!text) return this.speak(i + 1, gen);
+    const raw = original.slice(piece.start, piece.end);
+    const lead = raw.length - raw.trimStart().length;
+    const text = speakable(raw);
+    const next = () => (k + 1 < this.byS[i].length ? this.speak(i, k + 1, gen) : this.speak(i + 1, 0, gen));
+    if (!text) return next();
     const u = new SpeechSynthesisUtterance(text);
-    if (this.voice) {
-      u.voice = this.voice;
-      u.lang = this.voice.lang;
+    const voice = piece.d ? this.voices.d : this.voices.n;
+    if (voice) {
+      u.voice = voice;
+      u.lang = voice.lang;
     }
     u.rate = this.rate;
-    const exact = text === original;
+    const exact = text === raw.trim();
+    const base = piece.start + lead;
     u.onboundary = (e) => {
       if (gen !== this.gen || !exact || e.name !== 'word') return;
       const len = e.charLength || (text.slice(e.charIndex).match(/^\S+/) || [''])[0].length;
-      this.cb.onWord?.(i, e.charIndex, e.charIndex + len);
+      this.cb.onWord?.(i, base + e.charIndex, base + e.charIndex + len);
     };
     u.onend = () => {
       if (gen !== this.gen || !this.playing) return;
-      this.speak(i + 1, gen);
+      next();
     };
     u.onerror = (e) => {
       if (gen !== this.gen || e.error === 'interrupted' || e.error === 'canceled') return;
@@ -104,34 +114,70 @@ export class BrowserPlayer extends BasePlayer {
   }
 }
 
-// ---------- Cloud voices (MP3 per chunk of sentences) ----------
-const FIRST_CHUNK = 220; // small first request so playback starts quickly
-const NEXT_CHUNK = 900;
+// ---------- Cloud audio, shared by playback and "download ahead" ----------
+const pending = new Map(); // cache key -> Promise<Blob>
 
+export function segmentKey(provider, text) {
+  return provider.cacheId + '|' + text;
+}
+
+// Get a segment's audio: from the on-device cache if present, otherwise synthesize.
+// store: 'auto' follows the "keep cloud audio" setting; true always stores (downloads).
+export function segmentAudio(provider, text, { store = 'auto' } = {}) {
+  const key = segmentKey(provider, text);
+  if (pending.has(key)) return pending.get(key);
+  const p = (async () => {
+    const hash = await sha256(key);
+    const hit = await audioCache.get(hash).catch(() => null);
+    if (hit) return hit;
+    const blob = await provider.synthesize(text);
+    if (store === true || (store === 'auto' && settings.get('cacheAudio'))) {
+      await audioCache.put(hash, blob).catch(() => {});
+    }
+    return blob;
+  })();
+  pending.set(key, p);
+  // Only de-duplicates requests in flight; the on-device cache is the lasting store.
+  p.finally(() => pending.delete(key)).catch(() => {});
+  return p;
+}
+
+export async function isSegmentCached(provider, text) {
+  const hash = await sha256(segmentKey(provider, text));
+  return !!(await audioCache.get(hash).catch(() => null));
+}
+
+export async function deleteSegment(provider, text) {
+  await audioCache.delete(await sha256(segmentKey(provider, text))).catch(() => {});
+}
+
+// ---------- Cloud voices (MP3 per segment) ----------
 export class CloudPlayer extends BasePlayer {
-  constructor(sentences, cb, { provider, rate }) {
+  // providers: { n: narration provider, d: dialogue provider }
+  constructor(sentences, cb, { provider, providers, rate, dialogue = false, chapters = [] }) {
     super(sentences, cb);
-    this.provider = provider;
+    this.providers = providers || { n: provider, d: provider };
     this.rate = rate;
+    this.plan = buildSegments(sentences, { dialogue, chapters });
     this.audio = new Audio();
     this.audio.preload = 'auto';
-    this.chunk = null;
-    this.pending = new Map(); // text-key -> Promise<Blob>
+    this.seg = -1; // index of the loaded segment
     this.url = null;
 
     this.audio.addEventListener('timeupdate', () => this.track());
     this.audio.addEventListener('ended', () => {
-      if (!this.playing || !this.chunk) return;
-      if (this.chunk.end >= this.sentences.length) {
+      if (!this.playing || this.seg < 0) return;
+      if (this.seg + 1 >= this.plan.segments.length) {
         this.playing = false;
+        this.emitSentence(this.sentences.length - 1);
         this.cb.onState?.('ended');
       } else {
-        this.start(this.chunk.end, false);
+        this.startSegment(this.seg + 1, 0);
       }
     });
     this.audio.addEventListener('pause', () => {
       // OS-level pauses (headphones unplugged, lock-screen button) keep the UI in sync.
-      if (this.playing && !this.audio.ended && this.audio.src && !this.switching) {
+      if (this.playing && !this.audio.ended && this.audio.src) {
         this.playing = false;
         this.cb.onState?.('paused');
       }
@@ -144,106 +190,94 @@ export class CloudPlayer extends BasePlayer {
     });
   }
 
-  makeChunk(start, max) {
-    let end = start;
-    let text = '';
-    const offsets = []; // cumulative char ends for each sentence in the chunk
-    while (end < this.sentences.length) {
-      const s = speakable(this.sentences[end].t);
-      const next = text ? text + ' ' + s : s;
-      if (text && next.length > max) break;
-      text = next;
-      offsets.push(text.length);
-      end++;
-      if (text.length > max) break;
-    }
-    return { start, end, text, offsets };
+  providerFor(seg) {
+    return seg.d ? this.providers.d : this.providers.n;
   }
 
-  getAudio(chunk) {
-    const key = this.provider.cacheId + '|' + chunk.text;
-    if (this.pending.has(key)) return this.pending.get(key);
-    const p = (async () => {
-      const useCache = settings.get('cacheAudio');
-      const hash = await sha256(key);
-      if (useCache) {
-        const hit = await audioCache.get(hash).catch(() => null);
-        if (hit) return hit;
-      }
-      const blob = await this.provider.synthesize(chunk.text);
-      if (useCache) audioCache.put(hash, blob).catch(() => {});
-      return blob;
-    })();
-    this.pending.set(key, p);
-    p.catch(() => this.pending.delete(key));
-    if (this.pending.size > 6) this.pending.delete(this.pending.keys().next().value);
-    return p;
+  getAudio(k) {
+    const seg = this.plan.segments[k];
+    return segmentAudio(this.providerFor(seg), seg.text);
   }
 
   play(i = this.index) {
-    // Resume in place if we're paused inside the chunk that contains i.
-    if (this.chunk && this.audio.src && i >= this.chunk.start && i < this.chunk.end && i === this.index) {
+    // Resume in place if paused inside the loaded segment at this sentence.
+    if (this.seg >= 0 && this.audio.src && i === this.index && this.segHas(this.seg, i)) {
       this.playing = true;
       this.cb.onState?.('playing');
       this.audio.play().catch((e) => this.fail(e));
       return;
     }
-    this.start(i, true);
+    this.start(i);
   }
 
-  async start(i, first) {
+  segHas(k, i) {
+    return this.plan.segments[k]?.pieces.some((p) => p.i === i);
+  }
+
+  start(i) {
+    i = Math.max(0, Math.min(i, this.sentences.length - 1));
+    const k = this.plan.firstSeg[i];
+    if (k < 0) {
+      this.playing = false;
+      this.emitSentence(i);
+      return this.cb.onState?.('ended');
+    }
+    const piece = this.plan.segments[k].pieces.find((p) => p.i === i);
+    this.emitSentence(i);
+    this.startSegment(k, piece ? piece.off : 0);
+  }
+
+  async startSegment(k, offChars) {
     const gen = ++this.gen;
     this.playing = true;
-    i = Math.max(0, Math.min(i, this.sentences.length - 1));
-    const chunk = this.makeChunk(i, first ? FIRST_CHUNK : NEXT_CHUNK);
-    this.emitSentence(i);
-    if (!chunk.text) {
-      if (chunk.end >= this.sentences.length) {
-        this.playing = false;
-        return this.cb.onState?.('ended');
-      }
-      return this.start(chunk.end, first);
-    }
+    const seg = this.plan.segments[k];
+    if (offChars === 0) this.emitSentence(seg.pieces[0].i);
     this.cb.onState?.('loading');
     let blob;
     try {
-      blob = await this.getAudio(chunk);
+      blob = await this.getAudio(k);
     } catch (e) {
       if (gen === this.gen) this.fail(e);
       return;
     }
     if (gen !== this.gen) return;
-    this.chunk = chunk;
-    this.switching = true;
+    this.seg = k;
     if (this.url) URL.revokeObjectURL(this.url);
     this.url = URL.createObjectURL(blob);
     this.audio.src = this.url;
     this.audio.playbackRate = this.rate;
-    this.switching = false;
+    if (offChars > 0) {
+      // Starting mid-segment: jump to the sentence's estimated position.
+      await new Promise((r) => {
+        if (this.audio.readyState >= 1) return r();
+        this.audio.addEventListener('loadedmetadata', r, { once: true });
+        this.audio.addEventListener('error', r, { once: true });
+      });
+      if (gen !== this.gen) return;
+      const d = this.audio.duration;
+      if (d && isFinite(d)) this.audio.currentTime = Math.max(0, (offChars / seg.text.length) * d - 0.25);
+    }
     try {
       await this.audio.play();
       if (gen !== this.gen) return;
+      this.audio.playbackRate = this.rate;
       this.cb.onState?.('playing');
     } catch (e) {
       if (gen === this.gen) this.fail(e);
       return;
     }
-    // Prefetch the next chunk while this one plays.
-    if (chunk.end < this.sentences.length) {
-      this.getAudio(this.makeChunk(chunk.end, NEXT_CHUNK)).catch(() => {});
-    }
+    // Fetch the next two segments while this one plays.
+    for (const n of [k + 1, k + 2]) if (n < this.plan.segments.length) this.getAudio(n).catch(() => {});
   }
 
   // Estimate which sentence is being spoken from the playback position.
   track() {
-    const c = this.chunk;
+    const seg = this.plan.segments[this.seg];
     const d = this.audio.duration;
-    if (!c || !d || !isFinite(d)) return;
-    const pos = (this.audio.currentTime / d) * c.text.length;
-    let k = c.offsets.findIndex((end) => pos < end);
-    if (k < 0) k = c.offsets.length - 1;
-    const i = c.start + k;
-    if (i !== this.index) this.emitSentence(i);
+    if (!seg || !d || !isFinite(d) || !this.playing) return;
+    const pos = (this.audio.currentTime / d) * seg.text.length;
+    const piece = seg.pieces.find((p) => pos < p.end) || seg.pieces[seg.pieces.length - 1];
+    if (piece.i !== this.index) this.emitSentence(piece.i);
   }
 
   fail(e) {
@@ -261,9 +295,9 @@ export class CloudPlayer extends BasePlayer {
   seek(i) {
     i = Math.max(0, Math.min(i, this.sentences.length - 1));
     if (this.playing) {
-      this.start(i, true);
+      this.start(i);
     } else {
-      this.chunk = null;
+      this.seg = -1;
       this.audio.removeAttribute('src');
       this.index = i;
       this.cb.onSentence?.(i);

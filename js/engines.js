@@ -25,14 +25,16 @@ export const ELEVEN_MODELS = [
 ];
 
 export const elevenlabs = {
-  create() {
-    const { elevenKey, elevenVoice, elevenModel } = settings.all();
+  // voice: optional voice id overriding the saved one (used for the dialogue voice)
+  create({ voice } = {}) {
+    const { elevenKey, elevenModel } = settings.all();
+    const elevenVoice = voice || settings.get('elevenVoice');
     return {
       id: 'elevenlabs',
       cacheId: `el|${elevenVoice}|${elevenModel}`,
       async synthesize(text, signal) {
         const res = await fetch(
-          `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(elevenVoice)}?output_format=mp3_44100_128`,
+          `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(elevenVoice)}?output_format=mp3_44100_64`,
           {
             method: 'POST',
             signal,
@@ -69,8 +71,9 @@ export const OPENAI_MODELS = [
 ];
 
 export const openai = {
-  create() {
-    const { openaiKey, openaiVoice, openaiModel, openaiInstructions } = settings.all();
+  create({ voice } = {}) {
+    const { openaiKey, openaiModel, openaiInstructions } = settings.all();
+    const openaiVoice = voice || settings.get('openaiVoice');
     const instructions = openaiModel === 'gpt-4o-mini-tts' ? openaiInstructions.trim() : '';
     return {
       id: 'openai',
@@ -91,9 +94,9 @@ export const openai = {
   },
 };
 
-export function createCloudProvider(engine) {
-  if (engine === 'elevenlabs') return elevenlabs.create();
-  if (engine === 'openai') return openai.create();
+export function createCloudProvider(engine, opts) {
+  if (engine === 'elevenlabs') return elevenlabs.create(opts);
+  if (engine === 'openai') return openai.create(opts);
   throw new Error('Unknown engine ' + engine);
 }
 

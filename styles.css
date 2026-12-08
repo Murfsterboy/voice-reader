@@ -283,3 +283,15 @@ dialog.side .result-list, dialog.side .chapter-list, dialog.side .bookmark-list 
 .plain-list li > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .plain-list .sub { color: var(--muted); font-size: 13px; flex: none; align-self: center; }
 .stats .hint { margin: 6px 0; }
+
+/* Download audio */
+#dl-btn.busy svg { stroke: var(--accent); animation: pulse 1.4s ease-in-out infinite; }
+#dl-btn.ready svg { stroke: var(--accent); }
+@keyframes pulse { 50% { opacity: 0.35; } }
+.dl-range button { flex: 1; border: 0; background: transparent; padding: 8px 4px; border-radius: 9px; font-weight: 600; font-size: 14px; color: var(--muted); cursor: pointer; }
+.dl-range button[aria-pressed='true'] { background: var(--accent); color: var(--accent-ink); }
+.dl-status { margin: 12px 0 6px; font-weight: 600; }
+.bar.big { height: 8px; border-radius: 4px; margin: 0 0 8px; }
+.bar.big > i { transition: width 0.3s; }
+.hint.flush { margin: 4px 0; }
+.tag.offline { background: var(--accent); color: var(--accent-ink); }

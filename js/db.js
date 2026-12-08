@@ -46,6 +46,7 @@ export const audioCache = {
   get: (key) => tx('audio', 'readonly', (s) => s.get(key)),
   put: (key, blob) => tx('audio', 'readwrite', (s) => s.put(blob, key)),
   clear: () => tx('audio', 'readwrite', (s) => s.clear()),
+  delete: (key) => tx('audio', 'readwrite', (s) => s.delete(key)),
   count: () => tx('audio', 'readonly', (s) => s.count()),
 };
 

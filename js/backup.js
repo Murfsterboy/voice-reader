@@ -12,7 +12,8 @@ export async function buildBackup({ includeKeys = false } = {}) {
     app: 'voice-reader',
     version: 1,
     exportedAt: new Date().toISOString(),
-    docs: await docs.all(),
+    // offlineAudio describes this device's audio cache, which isn't in the backup.
+    docs: (await docs.all()).map(({ offlineAudio, ...d }) => d),
     settings: s,
     stats: loadStats(),
   };
